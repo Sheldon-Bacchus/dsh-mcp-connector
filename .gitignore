@@ -1,0 +1,7 @@
+node_modules/
+.sws/
+*.log
+*.bak
+*.bak-*
+*.tmp
+.DS_Store
