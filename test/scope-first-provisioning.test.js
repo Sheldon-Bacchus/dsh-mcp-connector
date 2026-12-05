@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createLazySpawnController } from '../lib/lazy-spawn.js';
 
-function harness({ tools = [], provisionImpl, eligible, disableImpl } = {}) {
+function harness({ tools = [], provisionImpl, eligible, disableImpl, governed = false } = {}) {
   const toolNames = new Set(tools);
   const agents = [{ id: 'agent_a', ctx: { tools: { restrict: () => () => {} } } }];
   const agentsSvc = { list: () => agents };
@@ -26,6 +26,7 @@ function harness({ tools = [], provisionImpl, eligible, disableImpl } = {}) {
     provision: provisionImpl ?? (async (record) => { toolNames.add(`mcp__${record.serverName}__ping`); }),
     disable: disableImpl ?? (async (record) => { disabled.push(record.key); }),
     isEligibleAtStartup: eligible,
+    isGovernedByScope: () => governed,
     pollIntervalMs: 5,
     requestTimeoutMs: 300,
     idleGraceMs: 5,
@@ -38,7 +39,7 @@ const alwaysRecord = (over = {}) => ({ key: 'k1', serverName: 'srv', injectionMo
 const sessionRecord = (over = {}) => ({ key: 'k2', serverName: 'srv2', injectionMode: 'session', enabled: true, transport: 'stdio', ...over });
 
 test('P0: 资格门拒绝时 always 连接不在启动阶段供给，并记为受管延迟', () => {
-  const { controller } = harness({ eligible: () => false });
+  const { controller } = harness({ eligible: () => false, governed: true });
   const record = alwaysRecord();
   assert.equal(controller.shouldProvisionAtStartup(record), false);
   assert.equal(controller.isDeferred(record), true);
@@ -64,7 +65,7 @@ test('P0: 资格门抛错时保守放行，不把已配置的连接静默摘掉'
 });
 
 test('P0: 会话落进绑定后重新供给，受管标记保留以便后续回收', async () => {
-  const { controller } = harness({ eligible: () => false });
+  const { controller } = harness({ eligible: () => false, governed: true });
   const record = alwaysRecord();
   controller.shouldProvisionAtStartup(record);
   await controller.ensureDormantAtStartup(record);
@@ -76,7 +77,7 @@ test('P0: 会话落进绑定后重新供给，受管标记保留以便后续回�
 });
 
 test('P0: 受管 always 在失去合格会话后可立即回收', async () => {
-  const { controller } = harness({ eligible: () => false });
+  const { controller } = harness({ eligible: () => false, governed: true });
   const record = alwaysRecord();
   controller.shouldProvisionAtStartup(record);
   await controller.ensureProvisioned(record);
@@ -94,11 +95,23 @@ test('P1: 未受管的 always 不因引用归零而释放，仍是常驻语义',
   assert.equal(controller.isDormant(record), false);
 });
 
-test('P1: 显式切回 always 会解除受管标记，恢复常驻', async () => {
-  const { controller } = harness({ eligible: () => false });
+test('P1: 切回 always 不解除对项目绑定的受管，会话退场后仍可回收', async () => {
+  const { controller } = harness({ eligible: () => false, governed: true });
   const record = alwaysRecord();
   controller.shouldProvisionAtStartup(record);
   assert.equal(controller.isDeferred(record), true);
+  await controller.onModeChanged({ ...record, injectionMode: 'always' });
+  // 受管是策略状态：模式切回 always 只改变「要不要现在供给」，不改变「归不归门管」。
+  assert.equal(controller.isDeferred(record), true);
+  const released = await controller.releaseIfIdle(record, { immediate: true });
+  assert.equal(released.released, true);
+});
+
+test('P1: 未受管的 always 切模式后仍是常驻语义', async () => {
+  const { controller } = harness({ governed: false });
+  const record = alwaysRecord();
+  assert.equal(controller.shouldProvisionAtStartup(record), true);
+  assert.equal(controller.isDeferred(record), false);
   await controller.onModeChanged({ ...record, injectionMode: 'always' });
   assert.equal(controller.isDeferred(record), false);
 });
