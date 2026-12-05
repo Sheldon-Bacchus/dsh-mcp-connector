@@ -184,8 +184,8 @@ test('/mcp lists groups and statuses, activates with per-server failure isolatio
   const actRes = await cmd.handler({ rawInput: '@影视', agent: h.agent });
   assert.equal(actRes.kind, 'success');
   assert.match(actRes.text, /已为当前会话激活（本会话有效，重启后重置；单工具授权另有持久存储，\/mcp drop 可撤销）：tmdb\(1工具\)、dramaclaw\(1工具\)/);
-  assert.match(actRes.text, /自动注入跳过：qmd/);
-  assert.match(actRes.text, /未找到工具\/失败：framethrower\(未找到连接\)/);
+  assert.match(actRes.text, /由自动注入管理，无需手动激活：qmd/);
+  assert.match(actRes.text, /未找到连接：framethrower/);
 
   const activeItems = h.sessionInjection.status(h.agent).active;
   assert.deepEqual(activeItems.map((a) => a.publicName), ['mcp__dramaclaw__story', 'mcp__tmdb__search']);
@@ -391,8 +391,8 @@ test('/mcp lazy-spawn shows [会话·休眠], spawns @影视 concurrently with f
   assert.equal(actRes.kind, 'success');
   assert.deepEqual(provisionedKeys.sort(), ['json-dramaclaw', 'json-framethrower', 'json-tmdb']);
   assert.match(actRes.text, /已为当前会话激活（本会话有效，重启后重置；单工具授权另有持久存储，\/mcp drop 可撤销）：tmdb\(2工具\)、dramaclaw\(1工具\)/);
-  assert.match(actRes.text, /自动注入跳过：qmd/);
-  assert.match(actRes.text, /未找到工具\/失败：framethrower\(拉起失败: spawn timeout\)/);
+  assert.match(actRes.text, /由自动注入管理，无需手动激活：qmd/);
+  assert.match(actRes.text, /失败：framethrower\(拉起失败: spawn timeout\)/);
 
   // 4. /mcp drop tmdb triggers releaseIfIdle for json-tmdb
   const dropOne = await cmd.handler({ rawInput: '/mcp drop tmdb', agent: h.agent });
