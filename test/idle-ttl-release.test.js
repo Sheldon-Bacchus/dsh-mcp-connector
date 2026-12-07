@@ -1127,3 +1127,52 @@ test('timeout: ensureProvisioned 挂起在 provision() 时按 timeoutMs 截断�
     h.dispose();
   }
 });
+
+test('releasingReason and noteTurnActivity: expose in-flight idle-ttl disable and cancel pending idle-ttl on turn activity', async () => {
+  const rec = alwaysRecord({ key: 'json-always-race', serverName: 'alwaysrace' });
+  let releaseDisable = null;
+  let disableCalls = 0;
+  const inFlight = new Map();
+  const h = createHarness({
+    records: [rec],
+    idleTtlMs: 40,
+    inFlight,
+    disableImpl: () => {
+      disableCalls += 1;
+      return new Promise((resolve) => {
+        releaseDisable = resolve;
+      });
+    },
+  });
+  try {
+    await h.controller.ensureProvisioned(rec);
+    assert.equal(h.controller.releasingReason(rec), null);
+
+    await wait(65);
+    assert.equal(disableCalls, 1, 'idle-ttl should enter disable');
+    assert.equal(typeof releaseDisable, 'function');
+    assert.equal(h.controller.isDormant(rec), false, 'isDormant stays false until disable finishes');
+    assert.equal(h.controller.releasingReason(rec), 'idle-ttl', 'releasingReason exposes active idle-ttl disable');
+
+    releaseDisable();
+    await wait(15);
+    assert.equal(h.controller.releasingReason(rec), null);
+    assert.equal(h.controller.isDormant(rec), true);
+    assert.equal(h.controller.isIdleDormant(rec), true);
+
+    // Re-provision, defer idle-ttl behind an in-flight call, then simulate turn activity before call settles.
+    releaseDisable = null;
+    await h.controller.ensureProvisioned(rec);
+    inFlight.set(rec.key, 1);
+    await wait(65);
+    assert.equal(disableCalls, 1, 'in-flight call must defer idle-ttl disable');
+
+    h.controller.noteTurnActivity(rec);
+    inFlight.set(rec.key, 0);
+    const settled = await h.controller.notifyCallSettled(rec);
+    assert.equal(settled.released, false);
+    assert.equal(disableCalls, 1, 'noteTurnActivity must cancel pending idle-ttl so call settlement does not disable');
+  } finally {
+    h.dispose();
+  }
+});

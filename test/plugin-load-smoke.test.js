@@ -250,6 +250,8 @@ test('smoke: turn/start only wakes idle-dormant always connections bound to the 
     let pauseSrvAUpdate = false;
     let releaseSrvAUpdate = null;
     let failSrvAUpdateOnce = false;
+    let pauseSrvADisable = false;
+    let releaseSrvADisable = null;
 
     ctx.provide('tools', {
       definitions: () => [...activeTools].map((name) => ({ name })),
@@ -283,6 +285,9 @@ test('smoke: turn/start only wakes idle-dormant always connections bound to the 
             failSrvAUpdateOnce = false;
             throw new Error('simulated srvA pass-1 wake failure');
           }
+        }
+        if (cfg.serverName === 'srvA' && disabled === true && pauseSrvADisable) {
+          await new Promise((resolve) => { releaseSrvADisable = resolve; });
         }
         if (cfg.serverName === 'srvA' && disabled === false) {
           await new Promise((resolve) => setTimeout(resolve, 25));
@@ -401,6 +406,34 @@ test('smoke: turn/start only wakes idle-dormant always connections bound to the 
     releaseSrvAUpdate();
     await serialSameWs;
     assert.equal(activeTools.has('mcp__srvA__ping'), true, 'same-workspace queued agent/created must wait for pass 2 after pass 1 finishes');
+
+    // 5. Same-workspace turn/start colliding with in-flight idle-ttl disable must NOT be dropped:
+    // keep srvA's idle-ttl disable paused before dormantKeys.add, fire turn/start on sessionB (must not wake srvA),
+    // fire turn/start on sessionA mid-disable, then release disable and verify srvA re-provisions automatically.
+    pauseSrvADisable = true;
+    releaseSrvADisable = null;
+    await new Promise((resolve) => setTimeout(resolve, 110));
+    assert.equal(typeof releaseSrvADisable, 'function', 'srvA idle-ttl disable must be paused in flight');
+    loaderEvents.length = 0;
+    ctx.emit('session/event', sessionB, { type: 'turn/start', data: { turn: 4 } });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(
+      loaderEvents.some((e) => e.id.includes('conn-a')),
+      false,
+      'unrelated sessionB turn/start must not touch in-flight disabling srvA',
+    );
+    ctx.emit('session/event', sessionA, { type: 'turn/start', data: { turn: 4 } });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    pauseSrvADisable = false;
+    releaseSrvADisable();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(activeTools.has('mcp__srvA__ping'), true, 'srvA must re-provision for sessionA turn/start that arrived mid-disable');
+    const srvAEvents = loaderEvents.filter((e) => e.id.includes('conn-a'));
+    assert.deepEqual(
+      srvAEvents.map((e) => e.disabled),
+      [true, false],
+      `srvA must finish disable(true) then re-enable(false) from the in-flight wake; events=${JSON.stringify(srvAEvents)}`,
+    );
 
     await fork.dispose();
     await ctx.fiber.dispose();
