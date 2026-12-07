@@ -1250,3 +1250,51 @@ test('timeout: slow releaseQueues disable does not exhaust ensureProvisioned bud
     h.dispose();
   }
 });
+
+test('timeout: ensureProvisioned still honors releaseTimeoutMs when beginExternalProvision holds barrier behind hung disable', async () => {
+  const rec = alwaysRecord({ key: 'json-ext-hung', serverName: 'exthung' });
+  let releaseHungDisable;
+  const h = createHarness({
+    records: [rec],
+    idleTtlMs: 30,
+    pollIntervalMs: 5,
+    disableImpl: () => new Promise((resolve) => {
+      releaseHungDisable = resolve;
+    }),
+  });
+  try {
+    await h.controller.ensureProvisioned(rec);
+    await wait(45);
+    assert.equal(h.controller.releasingReason(rec), 'idle-ttl');
+
+    // First verify bounded beginExternalProvision rolls back its barrier on timeout.
+    const extStart = Date.now();
+    await assert.rejects(
+      () => h.controller.beginExternalProvision(rec, { timeoutMs: 35 }),
+      /Timed out after 35ms waiting for external provision barrier/,
+    );
+    assert.ok(Date.now() - extStart < 250, 'bounded beginExternalProvision must reject near 35ms');
+    assert.equal(h.controller.isProvisioning(rec), false, 'timed-out beginExternalProvision must release external barrier');
+
+    // Now start an unbounded external provision holding the barrier behind the hung disable;
+    // ensureProvisioned({ releaseTimeoutMs: 30 }) must STILL time out near 30ms instead of hanging.
+    let extErr = null;
+    const unboundedExt = h.controller.beginExternalProvision(rec).catch((err) => { extErr = err; });
+    await wait(10);
+    assert.equal(h.controller.isProvisioning(rec), true);
+
+    const wakeStart = Date.now();
+    await assert.rejects(
+      () => h.controller.ensureProvisioned(rec, { timeoutMs: 45, releaseTimeoutMs: 30 }),
+      /Timed out after 30ms waiting for release/,
+    );
+    assert.ok(Date.now() - wakeStart < 250, 'ensureProvisioned must honor releaseTimeoutMs even behind external barrier');
+
+    releaseHungDisable();
+    await unboundedExt;
+    assert.equal(extErr, null);
+    h.controller.endExternalProvision(rec, { flushRelease: false });
+  } finally {
+    h.dispose();
+  }
+});

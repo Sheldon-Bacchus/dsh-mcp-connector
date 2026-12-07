@@ -5,7 +5,7 @@ import { createSessionToolGrantsController } from '../lib/session-tool-grants.js
 import { MCP_DOMAIN_GROUPS, expandTargets, registerSlashMcp } from '../lib/slash-mcp.js';
 import { registerTools } from '../lib/tools.js';
 
-function createHarness({ records, toolNames, admitImpl, visibleFn, allowedFn, ensureProvisioned, releaseIfIdle, isDormant, workspaceIdForAgent, withGrants = false }) {
+function createHarness({ records, toolNames, admitImpl, visibleFn, allowedFn, ensureProvisioned, releaseIfIdle, isDormant, releasingReason, noteTurnActivity, workspaceIdForAgent, withGrants = false }) {
   const registeredCommands = new Map();
   const registeredRoutes = new Map();
   const guards = [];
@@ -115,6 +115,8 @@ function createHarness({ records, toolNames, admitImpl, visibleFn, allowedFn, en
     ensureProvisioned,
     releaseIfIdle,
     isDormant,
+    releasingReason,
+    noteTurnActivity,
   });
 
   return {
@@ -442,6 +444,46 @@ test('/mcp <server> 唤醒被空闲 TTL 回收的 always 连接，并如实说�
   assert.equal(resLiveAlways.kind, 'success');
   assert.deepEqual(provisionedKeys, ['json-qmd']);
   assert.match(resLiveAlways.text, /由自动注入管理，无需手动激活：repomix/);
+});
+
+test('/mcp <server> wakes always and session connections whose disable is in flight (releasingReason non-null before dormant)', async () => {
+  const records = [
+    { key: 'json-qmd', serverName: 'qmd', name: 'QMD', injectionMode: 'always', enabled: true },
+    { key: 'json-tmdb', serverName: 'tmdb', name: 'TMDB', injectionMode: 'session', enabled: true },
+    { key: 'json-live', serverName: 'live', name: 'Live', injectionMode: 'always', enabled: true },
+  ];
+  const toolNames = ['mcp__qmd__query', 'mcp__tmdb__search', 'mcp__live__ping'];
+  const releasing = new Map([['json-qmd', 'idle-ttl'], ['json-tmdb', 'idle']]);
+  const wokenKeys = [];
+  const notedKeys = [];
+  const h = createHarness({
+    records,
+    toolNames,
+    isDormant: () => false,
+    releasingReason: (r) => releasing.get(r.key) ?? null,
+    noteTurnActivity: (r) => { notedKeys.push(r.key); },
+    ensureProvisioned: async (r) => {
+      wokenKeys.push(r.key);
+      releasing.delete(r.key);
+      return { provisioned: true, toolCount: 1 };
+    },
+  });
+
+  const resAlways = await h.command().handler({ rawInput: '/mcp qmd', agent: h.agent });
+  assert.equal(resAlways.kind, 'success');
+  assert.match(resAlways.text, /已唤醒休眠的自动注入连接.*qmd/);
+  assert.doesNotMatch(resAlways.text, /无需手动激活/);
+
+  const resSession = await h.command().handler({ rawInput: '/mcp tmdb', agent: h.agent });
+  assert.equal(resSession.kind, 'success');
+  assert.match(resSession.text, /已为当前会话激活.*tmdb/);
+
+  const resLive = await h.command().handler({ rawInput: '/mcp live', agent: h.agent });
+  assert.equal(resLive.kind, 'success');
+  assert.match(resLive.text, /由自动注入管理，无需手动激活：live/);
+
+  assert.deepEqual(wokenKeys, ['json-qmd', 'json-tmdb']);
+  assert.deepEqual(notedKeys, ['json-live']);
 });
 
 test('/mcp-connector/slash-catalog fails closed when sessionId is missing or unresolved, and reports tool statuses', async () => {
