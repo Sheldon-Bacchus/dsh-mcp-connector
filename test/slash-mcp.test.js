@@ -405,6 +405,39 @@ test('/mcp lazy-spawn shows [会话·休眠], spawns @影视 concurrently with f
   assert.deepEqual(releasedKeys, ['json-tmdb', 'json-dramaclaw']);
 });
 
+test('/mcp <server> 唤醒被空闲 TTL 回收的 always 连接，并如实说明已唤醒', async () => {
+  const records = [
+    { key: 'json-qmd', serverName: 'qmd', name: 'QMD', injectionMode: 'always', enabled: true },
+    { key: 'json-repomix', serverName: 'repomix', name: 'Repomix', injectionMode: 'always', enabled: true },
+  ];
+  const toolNames = ['mcp__repomix__pack'];
+  const dormantKeys = new Set(['json-qmd']);
+  const provisionedKeys = [];
+  const h = createHarness({
+    records,
+    toolNames,
+    isDormant: (r) => dormantKeys.has(r.key),
+    ensureProvisioned: async (r) => {
+      provisionedKeys.push(r.key);
+      dormantKeys.delete(r.key);
+      toolNames.push(`mcp__${r.serverName}__query`);
+      return { provisioned: true, toolCount: 1 };
+    },
+  });
+
+  // 列表把「空闲回收的 always」和常驻 always 区分开
+  const list = await h.command().handler({ rawInput: '/mcp', agent: h.agent });
+  assert.match(list.text, /\[自动注入·休眠\] qmd/);
+  assert.match(list.text, /\[自动注入\] repomix/);
+
+  const res = await h.command().handler({ rawInput: '/mcp qmd', agent: h.agent });
+  assert.equal(res.kind, 'success');
+  assert.deepEqual(provisionedKeys, ['json-qmd']);
+  assert.match(res.text, /已唤醒休眠的自动注入连接.*qmd/);
+  assert.doesNotMatch(res.text, /失败：/);
+  assert.equal(dormantKeys.has('json-qmd'), false);
+});
+
 test('/mcp-connector/slash-catalog fails closed when sessionId is missing or unresolved, and reports tool statuses', async () => {
   const records = [
     { key: 'json-tmdb', serverName: 'tmdb', name: 'TMDB', injectionMode: 'session', enabled: true },

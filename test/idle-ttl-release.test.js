@@ -1,0 +1,495 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
+import { createLazySpawnController } from '../lib/lazy-spawn.js';
+import { createSessionToolInjectionController } from '../lib/session-injection.js';
+import { createConnectionMetrics } from '../lib/connection-metrics.js';
+
+function createFakeMetrics() {
+  const releases = [];
+  return {
+    releases,
+    recordRelease(key, reason) { releases.push({ key, reason }); },
+    recordProvision() {},
+    recordProvisionLoader() {},
+    monotonicNow: () => performance.now(),
+  };
+}
+
+/**
+ * 同时挂上 session-injection 与 lazy-spawn 的最小宿主：两者按 lib/index.js 的
+ * 方式接线（激活项消失 → releaseIfIdle），并暴露可控的「在途调用数」。
+ */
+function createHarness({
+  records,
+  initialTools = [],
+  idleGraceMs = 8,
+  idleTtlMs = 0,
+  provisionImpl,
+  disableImpl,
+  hasAlwaysToolOverride,
+  inFlight = new Map(),
+  metrics = createFakeMetrics(),
+  now,
+} = {}) {
+  const toolNames = new Set(initialTools);
+  const restrictions = new Map();
+  const agentHandlers = new Map();
+  const agents = [];
+
+  function makeAgent(id) {
+    const agent = {
+      id,
+      ctx: {
+        tools: {
+          restrict({ deny }) {
+            restrictions.set(id, deny);
+            return () => restrictions.delete(id);
+          },
+        },
+      },
+    };
+    agents.push(agent);
+    return agent;
+  }
+
+  const agentA = makeAgent('agent_a');
+  const agentB = makeAgent('agent_b');
+  const agentsSvc = { list: () => [...agents], get: (id) => agents.find((agent) => agent.id === id) };
+  const toolsSvc = {
+    definitions: () => [...toolNames].map((name) => ({ name })),
+    guard: () => () => {},
+    restrict: () => () => {},
+  };
+  const mounted = { cleanups: [] };
+  const ctx = {
+    tools: toolsSvc,
+    on(name, handler) {
+      agentHandlers.set(`ctx:${name}`, handler);
+      return () => agentHandlers.delete(`ctx:${name}`);
+    },
+    inject(deps, cb) {
+      const scope = {
+        effect: (fn) => {
+          const cleanup = fn();
+          if (typeof cleanup === 'function') mounted.cleanups.push(cleanup);
+          return cleanup;
+        },
+        on: (name, handler) => {
+          agentHandlers.set(name, handler);
+          return () => agentHandlers.delete(name);
+        },
+      };
+      if (deps.includes('agents')) scope.agents = agentsSvc;
+      if (deps.includes('tools')) scope.tools = toolsSvc;
+      cb(scope);
+      return () => { for (const fn of mounted.cleanups) fn(); };
+    },
+  };
+
+  let controller = null;
+  const sessionInjection = createSessionToolInjectionController(ctx, {
+    getRecords: () => records,
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    now,
+    // lib/index.js 的接线方式：激活项没了就复查该连接的进程引用。
+    onActivationsRemoved: (connectionKeys) => {
+      for (const key of connectionKeys) {
+        const record = records.find((candidate) => candidate.key === key);
+        if (record) void controller?.releaseIfIdle(record);
+      }
+    },
+  });
+  sessionInjection.mountAgents({
+    agents: agentsSvc,
+    on: (name, handler) => {
+      agentHandlers.set(name, handler);
+      return () => agentHandlers.delete(name);
+    },
+  });
+
+  const provisionedCalls = [];
+  const disabledCalls = [];
+  const dormantEvents = [];
+  controller = createLazySpawnController(ctx, {
+    provision: async (record, opts) => {
+      provisionedCalls.push({ key: record.key, opts });
+      if (provisionImpl) return provisionImpl(record, toolNames);
+      toolNames.add(`mcp__${record.serverName}__ping`);
+    },
+    disable: async (record) => {
+      disabledCalls.push(record.key);
+      if (disableImpl) return disableImpl(record, toolNames);
+      for (const name of [...toolNames]) {
+        if (name.startsWith(`mcp__${record.serverName}__`)) toolNames.delete(name);
+      }
+    },
+    sessionInjection,
+    getInFlightCount: (key) => inFlight.get(key) ?? 0,
+    onDormant: async (record) => { dormantEvents.push(record.key); },
+    hasAlwaysToolOverride: hasAlwaysToolOverride ?? (() => false),
+    idleGraceMs,
+    idleTtlMs,
+    pollIntervalMs: 5,
+    requestTimeoutMs: 300,
+    metrics,
+    logger: { warn() {}, info() {} },
+  });
+
+  return {
+    agentA,
+    agentB,
+    agents,
+    agentsSvc,
+    toolNames,
+    sessionInjection,
+    controller,
+    provisionedCalls,
+    disabledCalls,
+    dormantEvents,
+    agentHandlers,
+    restrictions,
+    metrics,
+    dispose() {
+      controller.dispose();
+      sessionInjection.dispose();
+    },
+  };
+}
+
+const sessionRecord = (over = {}) => ({
+  key: 'k-session', serverName: 'sess_srv', injectionMode: 'session', enabled: true, transport: 'streamable-http', ...over,
+});
+const alwaysRecord = (over = {}) => ({
+  key: 'k-always', serverName: 'always_srv', injectionMode: 'always', enabled: true, transport: 'stdio', ...over,
+});
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function activate(h, agent, record, { publicNames, ttlMinutes } = {}) {
+  return h.sessionInjection.activate(agent, {
+    connectionKey: record.key,
+    publicNames: publicNames ?? [`mcp__${record.serverName}__ping`],
+    expectedRevision: h.sessionInjection.status(agent).revision,
+    confirmed: true,
+    ...(ttlMinutes === undefined ? {} : { ttlMinutes }),
+  });
+}
+
+/* ───────────── 一、session 模式回收缺口 ───────────── */
+
+test('session: deactivate 释放仍在运行的进程（无引用后按 grace 回收）', async () => {
+  const rec = sessionRecord();
+  const h = createHarness({ records: [rec], initialTools: ['mcp__sess_srv__ping'] });
+  try {
+    activate(h, h.agentA, rec);
+    assert.equal(h.controller.isDormant(rec), false);
+
+    h.sessionInjection.deactivate(h.agentA, {
+      expectedRevision: h.sessionInjection.status(h.agentA).revision,
+      connectionKey: rec.key,
+    });
+
+    await wait(40);
+    assert.deepEqual(h.disabledCalls, ['k-session']);
+    assert.equal(h.controller.isDormant(rec), true);
+    assert.deepEqual(h.dormantEvents, ['k-session']);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('session: 另一个会话仍持有激活时不释放，最后一个会话撤销后才释放', async () => {
+  const rec = sessionRecord();
+  const h = createHarness({ records: [rec], initialTools: ['mcp__sess_srv__ping'] });
+  try {
+    activate(h, h.agentA, rec);
+    activate(h, h.agentB, rec);
+
+    h.sessionInjection.deactivate(h.agentA, {
+      expectedRevision: h.sessionInjection.status(h.agentA).revision,
+      connectionKey: rec.key,
+    });
+    await wait(40);
+    assert.deepEqual(h.disabledCalls, []);
+    assert.equal(h.controller.isDormant(rec), false);
+
+    h.sessionInjection.deactivate(h.agentB, {
+      expectedRevision: h.sessionInjection.status(h.agentB).revision,
+      connectionKey: rec.key,
+    });
+    await wait(40);
+    assert.deepEqual(h.disabledCalls, ['k-session']);
+    assert.equal(h.controller.isDormant(rec), true);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('session: ttlMinutes 到期后释放进程，且不再出现在 active 里', async () => {
+  let clock = 1_000_000;
+  const rec = sessionRecord();
+  const h = createHarness({ records: [rec], initialTools: ['mcp__sess_srv__ping'], now: () => clock });
+  try {
+    activate(h, h.agentA, rec, { ttlMinutes: 1 });
+    assert.equal(h.sessionInjection.status(h.agentA).activeCount, 1);
+
+    clock += 61_000;
+    // 读取状态即触发过期清理，与 scheduleExpiry 到期后的 refresh 走同一条路径。
+    assert.equal(h.sessionInjection.status(h.agentA).activeCount, 0);
+
+    await wait(40);
+    assert.deepEqual(h.disabledCalls, ['k-session']);
+    assert.equal(h.controller.isDormant(rec), true);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('session: agent/disposed 后释放进程（最后一个会话退出不留残留）', async () => {
+  const rec = sessionRecord();
+  const h = createHarness({ records: [rec], initialTools: ['mcp__sess_srv__ping'] });
+  try {
+    activate(h, h.agentA, rec);
+    const onDisposed = h.agentHandlers.get('agent/disposed');
+    assert.equal(typeof onDisposed, 'function');
+    onDisposed({ agent: h.agentA });
+    h.agents.length = 0;
+    h.agents.push(h.agentB);
+
+    await wait(40);
+    assert.deepEqual(h.disabledCalls, ['k-session']);
+    assert.equal(h.controller.isDormant(rec), true);
+  } finally {
+    h.dispose();
+  }
+});
+
+/* ───────────── 一、在途调用硬保护 ───────────── */
+
+test('in-flight: 有在途调用时绝不 disable，结算归零后自动完成释放', async () => {
+  const rec = sessionRecord();
+  const inFlight = new Map([[rec.key, 1]]);
+  const h = createHarness({ records: [rec], initialTools: ['mcp__sess_srv__ping'], inFlight });
+  try {
+    const deferred = await h.controller.releaseIfIdle(rec, { immediate: true });
+    assert.deepEqual(deferred, { released: false, reason: 'inflight', inFlight: 1 });
+    assert.deepEqual(h.disabledCalls, []);
+    assert.ok(
+      h.metrics.releases.some((item) => item.key === rec.key && item.reason === 'inflight-call'),
+      'in-flight 暂缓必须记 inflight-call',
+    );
+
+    // 仍在途：复查也不动手
+    const stillBusy = await h.controller.notifyCallSettled(rec);
+    assert.equal(stillBusy.reason, 'inflight');
+    assert.deepEqual(h.disabledCalls, []);
+
+    inFlight.set(rec.key, 0);
+    const settled = await h.controller.notifyCallSettled(rec);
+    assert.equal(settled.released, true);
+    assert.deepEqual(h.disabledCalls, ['k-session']);
+    assert.equal(h.controller.isDormant(rec), true);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('in-flight: grace 计时器到期时若有在途调用同样只暂缓，不截断', async () => {
+  const rec = sessionRecord();
+  const inFlight = new Map();
+  const h = createHarness({ records: [rec], initialTools: ['mcp__sess_srv__ping'], idleGraceMs: 10, inFlight });
+  try {
+    activate(h, h.agentA, rec);
+    h.sessionInjection.deactivate(h.agentA, {
+      expectedRevision: h.sessionInjection.status(h.agentA).revision,
+      connectionKey: rec.key,
+    });
+    inFlight.set(rec.key, 2);
+    await wait(40);
+    assert.deepEqual(h.disabledCalls, []);
+    assert.equal(h.controller.isDormant(rec), false);
+
+    inFlight.set(rec.key, 0);
+    const settled = await h.controller.notifyCallSettled(rec);
+    assert.equal(settled.released, true);
+    assert.deepEqual(h.disabledCalls, ['k-session']);
+  } finally {
+    h.dispose();
+  }
+});
+
+/* ───────────── 二、always 空闲 TTL ───────────── */
+
+test('idle-ttl: always 连接在 TTL 到期且无在途调用时自动释放并标记休眠', async () => {
+  const rec = alwaysRecord();
+  const h = createHarness({ records: [rec], idleTtlMs: 25 });
+  try {
+    const provisioned = await h.controller.ensureProvisioned(rec);
+    assert.equal(provisioned.provisioned, true);
+    assert.equal(h.controller.isDormant(rec), false);
+    assert.equal(h.controller.isIdleDormant(rec), false);
+
+    await wait(60);
+    assert.deepEqual(h.disabledCalls, ['k-always']);
+    assert.equal(h.controller.isDormant(rec), true);
+    assert.equal(h.controller.isIdleDormant(rec), true);
+    assert.deepEqual(h.dormantEvents, ['k-always']);
+    assert.ok(
+      h.metrics.releases.some((item) => item.key === rec.key && item.reason === 'idle-ttl'),
+      'TTL 释放必须记 idle-ttl',
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test('idle-ttl: 有工具调用时（在途或在计时窗口内）不误释放', async () => {
+  const rec = alwaysRecord();
+  const inFlight = new Map();
+  const h = createHarness({ records: [rec], idleTtlMs: 25, inFlight });
+  try {
+    await h.controller.ensureProvisioned(rec);
+
+    // 调用开始：暂停计时
+    h.controller.suspendActivity(rec);
+    inFlight.set(rec.key, 1);
+    await wait(60);
+    assert.deepEqual(h.disabledCalls, [], '在途调用期间不得释放');
+
+    // 结算：重新开始计时，不会立刻释放
+    inFlight.set(rec.key, 0);
+    const settled = await h.controller.notifyCallSettled(rec);
+    assert.equal(settled.released, false);
+    await wait(10);
+    assert.deepEqual(h.disabledCalls, []);
+
+    // 新计时窗口到期后才释放
+    await wait(60);
+    assert.deepEqual(h.disabledCalls, ['k-always']);
+    assert.equal(h.controller.isDormant(rec), true);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('idle-ttl: TTL 到期瞬间仍有在途调用，则结算后才释放', async () => {
+  const rec = alwaysRecord();
+  const inFlight = new Map();
+  const h = createHarness({ records: [rec], idleTtlMs: 20, inFlight });
+  try {
+    await h.controller.ensureProvisioned(rec);
+    inFlight.set(rec.key, 1);
+    await wait(50);
+    assert.deepEqual(h.disabledCalls, []);
+    assert.equal(h.controller.isDormant(rec), false);
+
+    inFlight.set(rec.key, 0);
+    const settled = await h.controller.notifyCallSettled(rec);
+    assert.equal(settled.released, true);
+    assert.equal(settled.reason, 'idle-ttl');
+    assert.deepEqual(h.disabledCalls, ['k-always']);
+    assert.equal(h.controller.isIdleDormant(rec), true);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('idle-ttl: idleTtlMs <= 0 时不启动回收，always 仍是常驻语义', async () => {
+  const rec = alwaysRecord();
+  const h = createHarness({ records: [rec], idleTtlMs: 0 });
+  try {
+    await h.controller.ensureProvisioned(rec);
+    await wait(60);
+    assert.deepEqual(h.disabledCalls, []);
+    assert.equal(h.controller.isDormant(rec), false);
+    const released = await h.controller.releaseIfIdle(rec, { immediate: true });
+    assert.deepEqual(released, { released: false, reason: 'always' });
+  } finally {
+    h.dispose();
+  }
+});
+
+test('idle-ttl: 单工具 always 覆写锁住连接时不做 TTL 回收', async () => {
+  const rec = alwaysRecord();
+  let locked = true;
+  const h = createHarness({ records: [rec], idleTtlMs: 20, hasAlwaysToolOverride: () => locked });
+  try {
+    // 覆写从供给那一刻就存在：不启动计时器，也不产生到期释放。
+    await h.controller.ensureProvisioned(rec);
+    await wait(50);
+    assert.deepEqual(h.disabledCalls, []);
+    assert.equal(h.controller.isDormant(rec), false);
+
+    // 计时窗口内新增覆写：到期时被锁住，只记原因、不释放。
+    locked = false;
+    h.controller.touchActivity(rec);
+    locked = true;
+    await wait(50);
+    assert.deepEqual(h.disabledCalls, []);
+    assert.equal(h.controller.isDormant(rec), false);
+    assert.ok(
+      h.metrics.releases.some((item) => item.key === rec.key && item.reason === 'always-tool-override'),
+      '被覆写锁住的到期必须记 always-tool-override',
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test('idle-ttl: session 连接不参与空闲 TTL（只走引用计数）', async () => {
+  const rec = sessionRecord();
+  const h = createHarness({ records: [rec], idleTtlMs: 20 });
+  try {
+    await h.controller.ensureProvisioned(rec);
+    await wait(50);
+    assert.deepEqual(h.disabledCalls, []);
+    assert.equal(h.controller.isDormant(rec), false);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('idle-ttl: 唤醒后清休眠标记并重置计时，下一轮空闲再回收', async () => {
+  const rec = alwaysRecord();
+  const h = createHarness({ records: [rec], idleTtlMs: 25 });
+  try {
+    await h.controller.ensureProvisioned(rec);
+    await wait(60);
+    assert.equal(h.controller.isIdleDormant(rec), true);
+
+    const woken = await h.controller.ensureProvisioned(rec);
+    assert.equal(woken.provisioned, true);
+    assert.equal(h.controller.isDormant(rec), false);
+    assert.equal(h.controller.isIdleDormant(rec), false);
+
+    await wait(10);
+    assert.deepEqual(h.disabledCalls, ['k-always'], '唤醒后不应立刻再次释放');
+
+    await wait(60);
+    assert.deepEqual(h.disabledCalls, ['k-always', 'k-always']);
+    assert.equal(h.controller.isIdleDormant(rec), true);
+  } finally {
+    h.dispose();
+  }
+});
+
+/* ───────────── 指标探针 ───────────── */
+
+test('connection-metrics: getInFlightCount 是 O(1) 只读探针，未知键返回 0', () => {
+  const collector = createConnectionMetrics();
+  assert.equal(collector.getInFlightCount('unknown'), 0);
+  collector.recordCallStart('conn');
+  collector.recordCallStart('conn');
+  assert.equal(collector.getInFlightCount('conn'), 2);
+  collector.recordCallEnd('conn');
+  assert.equal(collector.getInFlightCount('conn'), 1);
+  collector.recordCallEnd('conn');
+  collector.recordCallEnd('conn');
+  assert.equal(collector.getInFlightCount('conn'), 0);
+  assert.equal(collector.getInFlightCount(''), 0);
+  assert.equal(collector.getInFlightCount(null), 0);
+  collector.seal();
+  assert.equal(collector.getInFlightCount('conn'), 0);
+});
