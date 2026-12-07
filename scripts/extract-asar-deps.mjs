@@ -132,14 +132,26 @@ export function ensureAsarDeps({
   outRoot = DEFAULT_ASAR_DEPS_ROOT,
   packages = BASE_PACKAGES,
   force = false,
+  allowStaleCache = false,
 } = {}) {
   const markerPath = join(outRoot, '.manifest.json');
   const asarPath = findAppAsar(repoRoot);
   if (!asarPath) {
-    if (existsSync(markerPath)) {
-      return { ok: true, cached: true, outRoot, asarPath: null, extracted: [] };
+    const hasCache = existsSync(markerPath)
+      && packages.every((pkg) => existsSync(join(outRoot, 'node_modules', ...pkg.split('/'), 'package.json')));
+    if (allowStaleCache && hasCache) {
+      return { ok: true, cached: true, source: 'stale-cache', asarAvailable: false, outRoot, asarPath: null, extracted: [] };
     }
-    return { ok: false, reason: 'app.asar not found', outRoot, asarPath: null, extracted: [] };
+    return {
+      ok: false,
+      cached: hasCache,
+      source: hasCache ? 'stale-cache' : 'missing',
+      asarAvailable: false,
+      reason: hasCache ? 'app.asar not found (stale cache ignored)' : 'app.asar not found',
+      outRoot,
+      asarPath: null,
+      extracted: [],
+    };
   }
 
   const asarMtimeMs = statSync(asarPath).mtimeMs;
@@ -151,7 +163,7 @@ export function ensureAsarDeps({
         && prev.asarMtimeMs === asarMtimeMs
         && packages.every((pkg) => existsSync(join(outRoot, 'node_modules', ...pkg.split('/'), 'package.json')))
       ) {
-        return { ok: true, cached: true, outRoot, asarPath, extracted: prev.extracted || [] };
+        return { ok: true, cached: true, source: 'asar', asarAvailable: true, outRoot, asarPath, extracted: prev.extracted || [] };
       }
     } catch {
       // fall through and re-extract
@@ -208,7 +220,7 @@ export function ensureAsarDeps({
       JSON.stringify({ asarPath, asarMtimeMs, extracted }, null, 2),
       'utf8',
     );
-    return { ok: true, cached: false, outRoot, asarPath, extracted };
+    return { ok: true, cached: false, source: 'asar', asarAvailable: true, outRoot, asarPath, extracted };
   } finally {
     closeSync(fd);
   }

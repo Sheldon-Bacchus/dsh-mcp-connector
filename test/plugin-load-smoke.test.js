@@ -1,16 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DEFAULT_ASAR_DEPS_ROOT, ensureAsarDeps } from '../scripts/extract-asar-deps.mjs';
 
-const asarStatus = ensureAsarDeps();
+const nodeModule = await import('node:module');
+const registerHooks = typeof nodeModule.registerHooks === 'function' ? nodeModule.registerHooks : null;
+const asarStatus = registerHooks
+  ? ensureAsarDeps()
+  : { ok: false, reason: 'node:module registerHooks unavailable (requires Node >= 22.15)' };
 const asarDepsAnchor = pathToFileURL(join(DEFAULT_ASAR_DEPS_ROOT, 'package.json')).href;
 
-if (asarStatus.ok) {
+if (registerHooks && asarStatus.ok) {
   registerHooks({
     resolve(specifier, context, nextResolve) {
       if (
@@ -205,6 +208,23 @@ test('smoke: turn/start only wakes idle-dormant always connections bound to the 
       createdAt: 1000,
       updatedAt: 1000,
     });
+    await seededDomain.tables.get('connections').put('conn-global', {
+      key: 'conn-global',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'srvGlobal',
+      serverName: 'srvGlobal',
+      transport: 'stdio',
+      command: 'node',
+      args: ['-e', ''],
+      env: {},
+      cwd: '',
+      headers: {},
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
     await seededDomain.tables.get('connection_scopes').put('active', {
       key: 'active',
       version: 1,
@@ -214,6 +234,7 @@ test('smoke: turn/start only wakes idle-dormant always connections bound to the 
       bindings: [
         { connectionKey: 'conn-a', global: false, projects: ['ws-a'] },
         { connectionKey: 'conn-b', global: false, projects: ['ws-b'] },
+        { connectionKey: 'conn-global', global: true, projects: [] },
       ],
     });
 
@@ -285,21 +306,46 @@ test('smoke: turn/start only wakes idle-dormant always connections bound to the 
     });
     await fork;
 
-    // Both workspaces have live tabs at startup, so both start provisioned.
+    // Both workspaces have live tabs at startup, so both start provisioned (along with global).
     assert.ok(
       activeTools.has('mcp__srvA__ping'),
       `expected srvA at startup; activeTools=${[...activeTools].join(',')}; loaderEvents=${JSON.stringify(loaderEvents)}; errors=${JSON.stringify(errors)}`,
     );
     assert.ok(activeTools.has('mcp__srvB__ping'));
+    assert.ok(activeTools.has('mcp__srvGlobal__ping'));
 
-    // After idleReleaseTtlMs passes, both go idle-dormant.
+    // After idleReleaseTtlMs passes, all go idle-dormant.
     await new Promise((resolve) => setTimeout(resolve, 140));
     assert.equal(activeTools.has('mcp__srvA__ping'), false);
     assert.equal(activeTools.has('mcp__srvB__ping'), false);
+    assert.equal(activeTools.has('mcp__srvGlobal__ping'), false);
 
-    // Emit turn/start only on sessionB: must wake srvB without waking srvA in the idle background tab.
+    // 1. Opening a new agent in ws-b (agent/created) wakes srvB + global, NOT idle-dormant srvA.
     loaderEvents.length = 0;
-    ctx.emit('session/event', sessionB, { type: 'turn/start', data: { turn: 1 } });
+    const agentB2 = { id: 'agent-b2', session: { id: 'sess-b2', header: { cwd: join(tmpDir, 'proj-b') } } };
+    agents.push(agentB2);
+    ctx.emit('agent/created', { agent: agentB2, source: 'new' });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(activeTools.has('mcp__srvB__ping'), true, `agent/created in ws-b should wake srvB; loaderEvents=${JSON.stringify(loaderEvents)}`);
+    assert.equal(activeTools.has('mcp__srvGlobal__ping'), true, 'global always should wake on agent/created');
+    assert.equal(activeTools.has('mcp__srvA__ping'), false, 'idle-dormant srvA in tab A must stay dormant when tab B opens');
+
+    // Let srvB + srvGlobal expire again, then verify turn/start from unknown workspace wakes global only.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(activeTools.has('mcp__srvB__ping'), false);
+    assert.equal(activeTools.has('mcp__srvGlobal__ping'), false);
+
+    const unknownSession = { id: 'sess-unknown', header: { cwd: join(tmpDir, 'unregistered-dir') } };
+    ctx.emit('session/event', unknownSession, { type: 'turn/start', data: { turn: 1 } });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(activeTools.has('mcp__srvGlobal__ping'), true, 'unknown workspace turn/start should still wake global:true always');
+    assert.equal(activeTools.has('mcp__srvA__ping'), false, 'project-scoped srvA must remain dormant on unknown workspace turn');
+    assert.equal(activeTools.has('mcp__srvB__ping'), false, 'project-scoped srvB must remain dormant on unknown workspace turn');
+
+    // 2. Emit turn/start on sessionB: wakes srvB without waking srvA.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    loaderEvents.length = 0;
+    ctx.emit('session/event', sessionB, { type: 'turn/start', data: { turn: 2 } });
     await new Promise((resolve) => setTimeout(resolve, 30));
 
     assert.equal(activeTools.has('mcp__srvB__ping'), true, `srvB in active turn workspace should wake; loaderEvents=${JSON.stringify(loaderEvents)}`);

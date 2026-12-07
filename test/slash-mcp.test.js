@@ -436,6 +436,12 @@ test('/mcp <server> 唤醒被空闲 TTL 回收的 always 连接，并如实说�
   assert.match(res.text, /已唤醒休眠的自动注入连接.*qmd/);
   assert.doesNotMatch(res.text, /失败：/);
   assert.equal(dormantKeys.has('json-qmd'), false);
+
+  // 非休眠的 always 目标不得触发重复 ensureProvisioned
+  const resLiveAlways = await h.command().handler({ rawInput: '/mcp repomix', agent: h.agent });
+  assert.equal(resLiveAlways.kind, 'success');
+  assert.deepEqual(provisionedKeys, ['json-qmd']);
+  assert.match(resLiveAlways.text, /由自动注入管理，无需手动激活：repomix/);
 });
 
 test('/mcp-connector/slash-catalog fails closed when sessionId is missing or unresolved, and reports tool statuses', async () => {

@@ -28,6 +28,8 @@ function createHarness({
   provisionImpl,
   disableImpl,
   hasAlwaysToolOverride,
+  isEligibleAtStartup,
+  isGovernedByScope,
   inFlight = new Map(),
   metrics = createFakeMetrics(),
   now,
@@ -97,7 +99,7 @@ function createHarness({
     onActivationsRemoved: (connectionKeys) => {
       for (const key of connectionKeys) {
         const record = records.find((candidate) => candidate.key === key);
-        if (record) void controller?.releaseIfIdle(record);
+        if (record) void controller?.releaseIfIdle(record, { deferIfProvisioning: true });
       }
     },
   });
@@ -126,9 +128,12 @@ function createHarness({
       }
     },
     sessionInjection,
+    getRecord: (key) => records.find((candidate) => candidate.key === key) ?? null,
     getInFlightCount: (key) => inFlight.get(key) ?? 0,
     onDormant: async (record) => { dormantEvents.push(record.key); },
     hasAlwaysToolOverride: hasAlwaysToolOverride ?? (() => false),
+    ...(isEligibleAtStartup ? { isEligibleAtStartup } : {}),
+    ...(isGovernedByScope ? { isGovernedByScope } : {}),
     idleGraceMs,
     idleTtlMs,
     pollIntervalMs: 5,
@@ -492,4 +497,149 @@ test('connection-metrics: getInFlightCount 是 O(1) 只读探针，未知键返�
   assert.equal(collector.getInFlightCount(null), 0);
   collector.seal();
   assert.equal(collector.getInFlightCount('conn'), 0);
+});
+
+/* ───────────── 审阅 P1/P2 边界回归 ───────────── */
+
+test('concurrency: 并发触发立即释放（含异步 disable）时只调用一次 disable', async () => {
+  const rec = sessionRecord();
+  let resolveDisable;
+  const disableStarted = [];
+  const h = createHarness({
+    records: [rec],
+    disableImpl: () => new Promise((resolve) => {
+      disableStarted.push(rec.key);
+      resolveDisable = resolve;
+    }),
+  });
+  try {
+    await h.controller.ensureProvisioned(rec);
+    const p1 = h.controller.releaseIfIdle(rec, { immediate: true, reason: 'disposed' });
+    const p2 = h.controller.releaseIfIdle(rec, { immediate: true, reason: 'disposed' });
+    await wait(10);
+    assert.equal(disableStarted.length, 1, '并发释放只能启动一次 disable');
+    resolveDisable();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.released, true);
+    assert.equal(r2.released, false);
+    assert.equal(r2.reason, 'already-dormant');
+    assert.deepEqual(h.disabledCalls, ['k-session']);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('concurrency: 供给在途期间收到 releaseIfIdle，供给完成后补做释放', async () => {
+  const rec = sessionRecord();
+  let releaseProvision;
+  const h = createHarness({
+    records: [rec],
+    provisionImpl: (record, toolNames) => new Promise((resolve) => {
+      releaseProvision = () => {
+        toolNames.add(`mcp__${record.serverName}__ping`);
+        resolve();
+      };
+    }),
+  });
+  try {
+    const provPromise = h.controller.ensureProvisioned(rec);
+    await wait(10);
+    const earlyRel = await h.controller.releaseIfIdle(rec, {
+      immediate: true,
+      reason: 'disposed',
+      deferIfProvisioning: true,
+    });
+    assert.deepEqual(earlyRel, { released: false, reason: 'inflight' });
+    assert.deepEqual(h.disabledCalls, []);
+
+    releaseProvision();
+    await provPromise;
+    await wait(25);
+    assert.deepEqual(h.disabledCalls, ['k-session'], '供给完成后必须兑现待处理释放');
+    assert.equal(h.controller.isDormant(rec), true);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('in-flight + epoch: 暂缓期间新会话落入受管 always 工作区，结算后复验资格并放弃释放', async () => {
+  const rec = alwaysRecord();
+  let eligible = true;
+  const inFlight = new Map();
+  const h = createHarness({
+    records: [rec],
+    inFlight,
+    isGovernedByScope: () => true,
+    isEligibleAtStartup: () => eligible,
+  });
+  try {
+    assert.equal(h.controller.shouldProvisionAtStartup(rec), true);
+    await h.controller.ensureProvisioned(rec);
+    assert.equal(h.controller.isDeferred(rec), true);
+
+    eligible = false;
+    inFlight.set(rec.key, 1);
+    const deferred = await h.controller.releaseIfIdle(rec, { immediate: true, reason: 'disposed' });
+    assert.equal(deferred.released, false);
+    assert.equal(deferred.reason, 'inflight');
+
+    // 在途调用结束前，新会话进入该连接绑定的工作区
+    eligible = true;
+    inFlight.set(rec.key, 0);
+    const settled = await h.controller.notifyCallSettled(rec);
+    assert.equal(settled.released, false);
+    assert.deepEqual(h.disabledCalls, [], '已有新会话命中工作区时不得继续 disable');
+    assert.equal(h.controller.isDormant(rec), false);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('in-flight + epoch: always->session 模式切换取消旧 TTL，不被过期定时器覆盖为 idle-ttl', async () => {
+  const records = [alwaysRecord()];
+  const inFlight = new Map();
+  const h = createHarness({ records, inFlight, idleTtlMs: 30, idleGraceMs: 5 });
+  try {
+    await h.controller.ensureProvisioned(records[0]);
+    inFlight.set('k-always', 1);
+
+    // 切为 session：旧的 always TTL 必须立刻失效，且 session 释放因在途挂起
+    records[0] = { ...records[0], injectionMode: 'session' };
+    const modeRes = await h.controller.onModeChanged(records[0]);
+    assert.equal(modeRes.reason, 'inflight');
+
+    // 等过原 always TTL（30ms）：旧定时器绝不能把待释放原因覆盖成 idle-ttl
+    await wait(50);
+    assert.deepEqual(h.disabledCalls, []);
+
+    inFlight.set('k-always', 0);
+    const settled = await h.controller.notifyCallSettled(records[0]);
+    assert.equal(settled.released, true);
+    assert.deepEqual(h.disabledCalls, ['k-always']);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('idle-ttl: reconcileActivity 在取消最后一个单工具覆写后重启 always 空闲计时', async () => {
+  const rec = alwaysRecord();
+  let locked = true;
+  const h = createHarness({
+    records: [rec],
+    idleTtlMs: 25,
+    hasAlwaysToolOverride: () => locked,
+  });
+  try {
+    await h.controller.ensureProvisioned(rec);
+    await wait(45);
+    assert.deepEqual(h.disabledCalls, []);
+
+    locked = false;
+    h.controller.reconcileActivity(rec);
+    await wait(55);
+    assert.deepEqual(h.disabledCalls, ['k-always']);
+    assert.equal(h.controller.isIdleDormant(rec), true);
+  } finally {
+    h.dispose();
+  }
 });
