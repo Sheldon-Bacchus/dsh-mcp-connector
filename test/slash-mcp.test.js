@@ -518,6 +518,21 @@ test('/mcp <server> retries superseded wake and never falsely reports alwaysMana
   assert.equal(resStuck.kind, 'error');
   assert.match(resStuck.text, /stuck\(唤醒被并发重配抢占/);
   assert.doesNotMatch(resStuck.text, /无需手动激活/);
+
+  // Even if residual tools are still present in toolNames when ensureProvisioned returns skipped (ineligible/disabled),
+  // /mcp must NOT report woken / alwaysManaged.
+  const resIneligible = await (async () => {
+    const h2 = createHarness({
+      records: [{ key: 'json-gone', serverName: 'gone', name: 'Gone', injectionMode: 'always', enabled: true }],
+      toolNames: ['mcp__gone__residual'],
+      isDormant: () => true,
+      ensureProvisioned: async () => ({ provisioned: false, toolCount: 0, skipped: true, reason: 'ineligible' }),
+    });
+    return h2.command().handler({ rawInput: '/mcp gone', agent: h2.agent });
+  })();
+  assert.equal(resIneligible.kind, 'error');
+  assert.match(resIneligible.text, /gone\(连接已停用或已离开可见工作区\)/);
+  assert.doesNotMatch(resIneligible.text, /已唤醒|无需手动激活/);
 });
 
 test('/mcp-connector/slash-catalog fails closed when sessionId is missing or unresolved, and reports tool statuses', async () => {

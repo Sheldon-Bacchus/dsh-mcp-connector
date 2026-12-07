@@ -1483,3 +1483,30 @@ test('concurrency: followSuperseded wake skips re-provision when workspace eligi
     h.dispose();
   }
 });
+
+test('runtime-imported project-scoped always connection registers deferredKeys on markActive and reclaims without TTL', async () => {
+  const rec = alwaysRecord({ key: 'json-rt-import', serverName: 'rtimport' });
+  let eligible = true;
+  const h = createHarness({
+    records: [rec],
+    idleTtlMs: 0,
+    isGovernedByScope: () => true,
+    isEligibleAtStartup: () => eligible,
+  });
+  try {
+    await h.controller.beginExternalProvision(rec);
+    h.toolNames.add('mcp__rtimport__ping');
+    h.controller.markActive(rec, { preservePendingProvision: true });
+    h.controller.endExternalProvision(rec, { flushRelease: true });
+
+    assert.equal(h.controller.isDeferred(rec), true, 'markActive on governed record must register deferredKeys');
+
+    eligible = false;
+    const rel = await h.controller.releaseIfIdle(rec, { immediate: true, reason: 'directory' });
+    assert.equal(rel.released, true, 'runtime-imported governed always must reclaim even with idleTtlMs=0');
+    assert.equal(h.controller.isDormant(rec), true);
+    assert.equal(h.toolNames.has('mcp__rtimport__ping'), false);
+  } finally {
+    h.dispose();
+  }
+});
