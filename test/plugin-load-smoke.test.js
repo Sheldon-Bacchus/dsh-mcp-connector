@@ -263,6 +263,9 @@ test('smoke: turn/start only wakes idle-dormant always connections bound to the 
         return found;
       },
       create: async (entry) => {
+        if (entry.config?.serverName === 'srvB') {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
         loaderEntries.set(entry.id, { id: entry.id, options: { name: entry.name, config: entry.config, disabled: entry.disabled } });
         loaderEvents.push({ op: 'create', id: entry.id, disabled: entry.disabled });
         if (!entry.disabled) activeTools.add(`mcp__${entry.config.serverName}__ping`);
@@ -320,13 +323,13 @@ test('smoke: turn/start only wakes idle-dormant always connections bound to the 
     assert.equal(activeTools.has('mcp__srvB__ping'), false);
     assert.equal(activeTools.has('mcp__srvGlobal__ping'), false);
 
-    // 1. Opening a new agent in ws-b (agent/created) wakes srvB + global, NOT idle-dormant srvA.
+    // 1. Opening a new agent in ws-b (awaited serial agent/created) wakes srvB + global within budget
+    // BEFORE tools.resolve() on step 1, while keeping idle-dormant srvA asleep.
     loaderEvents.length = 0;
     const agentB2 = { id: 'agent-b2', session: { id: 'sess-b2', header: { cwd: join(tmpDir, 'proj-b') } } };
     agents.push(agentB2);
-    ctx.emit('agent/created', { agent: agentB2, source: 'new' });
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    assert.equal(activeTools.has('mcp__srvB__ping'), true, `agent/created in ws-b should wake srvB; loaderEvents=${JSON.stringify(loaderEvents)}`);
+    await ctx.serial('agent/created', { agent: agentB2, source: 'new' });
+    assert.equal(activeTools.has('mcp__srvB__ping'), true, `serial agent/created in ws-b should wake srvB before returning; loaderEvents=${JSON.stringify(loaderEvents)}`);
     assert.equal(activeTools.has('mcp__srvGlobal__ping'), true, 'global always should wake on agent/created');
     assert.equal(activeTools.has('mcp__srvA__ping'), false, 'idle-dormant srvA in tab A must stay dormant when tab B opens');
 
@@ -350,6 +353,236 @@ test('smoke: turn/start only wakes idle-dormant always connections bound to the 
 
     assert.equal(activeTools.has('mcp__srvB__ping'), true, `srvB in active turn workspace should wake; loaderEvents=${JSON.stringify(loaderEvents)}`);
     assert.equal(activeTools.has('mcp__srvA__ping'), false, 'srvA in idle background tab must stay dormant');
+
+    await fork.dispose();
+    await ctx.fiber.dispose();
+  } finally {
+    if (prevDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevDshHome;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('smoke: production session disposal during provisioning and always reconfigure vs idle TTL', async (t) => {
+  if (!asarStatus.ok || !existsSync(join(DEFAULT_ASAR_DEPS_ROOT, 'node_modules', '@deepseek-ai', 'cordis', 'package.json'))) {
+    t.skip(`app.asar dependencies unavailable: ${asarStatus.reason || 'missing extracted packages'}`);
+    return;
+  }
+
+  const [{ Context }, plugin] = await Promise.all([
+    import('@deepseek-ai/cordis'),
+    import('../lib/index.js'),
+  ]);
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-mcp-prod-races-'));
+  const prevDshHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = tmpDir;
+
+  const ctx = new Context();
+  try {
+    const storage = makeFakeStorageDomain();
+    const seededDomain = await storage.open({
+      tables: {
+        connections: {},
+        grants: {},
+        catalog: {},
+        snapshots: {},
+        governance: {},
+        connection_scopes: {},
+        tool_catalog: {},
+        connection_statistics: {},
+        domain_groups: {},
+        tool_injection_overrides: {},
+      },
+    });
+    await seededDomain.tables.get('connections').put('conn-sess', {
+      key: 'conn-sess',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'srvSess',
+      serverName: 'srvSess',
+      transport: 'stdio',
+      command: 'node',
+      args: ['-e', ''],
+      env: {},
+      cwd: '',
+      headers: {},
+      enabled: true,
+      injectionMode: 'session',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    await seededDomain.tables.get('connections').put('conn-always', {
+      key: 'conn-always',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'srvalways',
+      serverName: 'srvalways',
+      transport: 'stdio',
+      command: 'node',
+      args: ['-e', ''],
+      env: {},
+      cwd: '',
+      headers: {},
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    await seededDomain.tables.get('connection_scopes').put('active', {
+      key: 'active',
+      version: 1,
+      revision: 1,
+      updatedAt: 1000,
+      history: [],
+      bindings: [
+        { connectionKey: 'conn-sess', global: true, projects: [] },
+        { connectionKey: 'conn-always', global: true, projects: [] },
+      ],
+    });
+    await seededDomain.tables.get('tool_catalog').put('conn-sess', {
+      connectionKey: 'conn-sess',
+      connectorId: '__json__',
+      serverName: 'srvSess',
+      tools: [{ name: 'ping', publicName: 'mcp__srvSess__ping', description: 'ping' }],
+      updatedAt: 1000,
+    });
+
+    const activeTools = new Set();
+    const loaderEvents = [];
+    const loaderEntries = new Map();
+    const registeredTools = new Map();
+    const registeredCommands = new Map();
+    const session1 = { id: 'sess-1', header: { cwd: join(tmpDir, 'proj-1') } };
+    const agent1 = { id: 'agent-1', session: session1 };
+    const agents = [agent1];
+
+    let pauseSessEnable = false;
+    let releaseSessEnable = null;
+    let alwaysUpdateDelayMs = 0;
+
+    ctx.provide('tools', {
+      definitions: () => [...activeTools].map((name) => ({ name })),
+      register: (def) => {
+        if (def?.name) registeredTools.set(def.name, def);
+        return () => registeredTools.delete(def?.name);
+      },
+      guard: () => () => {},
+      restrict: () => () => {},
+    });
+    ctx.provide('commands', {
+      register: (cmd) => {
+        if (cmd?.name) registeredCommands.set(cmd.name, cmd);
+        return () => registeredCommands.delete(cmd?.name);
+      },
+    });
+    ctx.provide('storageDomain', storage);
+    ctx.provide('loader', {
+      entries: () => [...loaderEntries.values()],
+      resolve: (id) => {
+        const found = loaderEntries.get(id);
+        if (!found) throw new Error(`missing entry ${id}`);
+        return found;
+      },
+      create: async (entry) => {
+        if (entry.config?.serverName === 'srvSess' && entry.disabled === false && pauseSessEnable) {
+          await new Promise((resolve) => { releaseSessEnable = resolve; });
+        }
+        loaderEntries.set(entry.id, { id: entry.id, options: { name: entry.name, config: entry.config, disabled: entry.disabled } });
+        loaderEvents.push({ op: 'create', server: entry.config?.serverName, disabled: entry.disabled });
+        if (!entry.disabled) activeTools.add(`mcp__${entry.config.serverName}__ping`);
+      },
+      update: async (id, patch) => {
+        const cur = loaderEntries.get(id);
+        const disabled = patch.disabled ?? cur.options.disabled;
+        const cfg = patch.config ?? cur.options.config;
+        if (cfg.serverName === 'srvSess' && disabled === false && pauseSessEnable) {
+          await new Promise((resolve) => { releaseSessEnable = resolve; });
+        }
+        if (cfg.serverName === 'srvalways' && disabled === false && alwaysUpdateDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, alwaysUpdateDelayMs));
+        }
+        loaderEntries.set(id, { id, options: { ...cur.options, config: cfg, disabled } });
+        loaderEvents.push({ op: 'update', server: cfg.serverName, disabled });
+        const toolName = `mcp__${cfg.serverName}__ping`;
+        if (disabled) activeTools.delete(toolName);
+        else activeTools.add(toolName);
+      },
+      remove: async () => {},
+      disable: async () => {},
+      enable: async () => {},
+    });
+    ctx.provide('workspaceRegistry', {
+      list: () => [{ id: 'ws-1', path: join(tmpDir, 'proj-1'), sessionIds: ['agent-1', 'sess-1'] }],
+      get: (id) => ({ id }),
+      findByPath: () => null,
+    });
+    ctx.provide('agents', {
+      list: () => agents,
+      get: (id) => agents.find((a) => a.id === id),
+    });
+
+    const fork = ctx.plugin(plugin, {
+      catalogUrl: '',
+      persistSecrets: false,
+      openBrowser: false,
+      idleReleaseTtlMs: 70,
+      __sessionToolGrantsDisabled: true,
+      __metricsDisabled: true,
+    });
+    await fork;
+
+    // 1. Always reconfigure vs old idle TTL: wait 45ms of 70ms TTL, then run a 60ms reconfigure.
+    assert.equal(activeTools.has('mcp__srvalways__ping'), true);
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    loaderEvents.length = 0;
+    alwaysUpdateDelayMs = 60;
+    const reconfigureTool = registeredTools.get('mcp_connector_reconfigure');
+    assert.ok(reconfigureTool, 'mcp_connector_reconfigure must be registered');
+    const reconfRes = await reconfigureTool.execute({
+      key: 'conn-always',
+      json: JSON.stringify({
+        mcpServers: {
+          srvalways: {
+            command: 'node',
+            args: ['-e', 'console.log(1)'],
+          },
+        },
+      }),
+    });
+    assert.equal(reconfRes.ok, true, `reconfigure should succeed: ${reconfRes.message}`);
+    const alwaysDisablesDuringReconf = loaderEvents.filter((e) => e.server === 'srvalways' && e.disabled === true);
+    assert.deepEqual(alwaysDisablesDuringReconf, [], 'old idle TTL must not disable always during reconfigure');
+    assert.equal(activeTools.has('mcp__srvalways__ping'), true, 'reconfigured always must stay active immediately after reconfigure');
+
+    // Fresh idle TTL after reconfigure must eventually release srvalways.
+    await new Promise((resolve) => setTimeout(resolve, 110));
+    assert.equal(activeTools.has('mcp__srvalways__ping'), false, 'fresh TTL after reconfigure should make srvalways idle-dormant');
+
+    // 2. Production session disposal scan while dormant+provisioning:
+    // /mcp srvSess starts provisioning (dormant flag still set until tools arrive), agent1 disposes mid-flight.
+    const mcpCmd = registeredCommands.get('mcp');
+    assert.ok(mcpCmd, '/mcp command must be registered');
+    loaderEvents.length = 0;
+    pauseSessEnable = true;
+    const mcpPromise = mcpCmd.handler({ rawInput: 'srvSess', agent: agent1 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(typeof releaseSessEnable, 'function', 'srvSess loader.update should be in flight');
+
+    // Last agent exits while srvSess is still provisioning (and still marked dormant).
+    agents.length = 0;
+    ctx.emit('agent/disposed', { agent: agent1 });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    // Finish provisioning: post-provision release must immediately disable srvSess.
+    pauseSessEnable = false;
+    releaseSessEnable();
+    await mcpPromise;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.equal(activeTools.has('mcp__srvSess__ping'), false, 'session connection whose last agent disposed mid-provision must be released');
+    const sessDisables = loaderEvents.filter((e) => e.server === 'srvSess' && e.disabled === true);
+    assert.ok(sessDisables.length >= 1, `expected post-provision disable for srvSess; loaderEvents=${JSON.stringify(loaderEvents)}`);
 
     await fork.dispose();
     await ctx.fiber.dispose();

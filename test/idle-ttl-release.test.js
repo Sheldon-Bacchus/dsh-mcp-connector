@@ -643,3 +643,175 @@ test('idle-ttl: reconcileActivity 在取消最后一个单工具覆写后重启 
     h.dispose();
   }
 });
+
+test('concurrency: grace releaseIfIdle 撞上供给在途时暂缓，供给收尾后按 grace 释放且不被同代次降级', async () => {
+  const rec = sessionRecord();
+  let releaseProvision;
+  const h = createHarness({
+    records: [rec],
+    idleGraceMs: 25,
+    provisionImpl: (record, toolNames) => new Promise((resolve) => {
+      releaseProvision = () => {
+        toolNames.add(`mcp__${record.serverName}__ping`);
+        resolve();
+      };
+    }),
+  });
+  try {
+    const provPromise = h.controller.ensureProvisioned(rec);
+    await wait(10);
+
+    // 1. 非 immediate（grace）入口撞上供给在途，不能因为 markProvisioned 清 timer 而漏释。
+    const graceRes = await h.controller.releaseIfIdle(rec, {
+      immediate: false,
+      reason: 'deactivate',
+      deferIfProvisioning: true,
+    });
+    assert.deepEqual(graceRes, { released: false, reason: 'inflight' });
+
+    releaseProvision();
+    await provPromise;
+    assert.deepEqual(h.disabledCalls, [], 'grace 窗口内尚不应立即 disable');
+
+    await wait(50);
+    assert.deepEqual(h.disabledCalls, ['k-session'], 'grace 到期后必须释放');
+    assert.equal(h.controller.isDormant(rec), true);
+
+    // 2. 再次供给期间先收到 immediate:true，再收到 grace(immediate:false)，不能被降级。
+    let releaseSecond;
+    const rec2 = sessionRecord({ key: 'k-session-2', serverName: 'srv2' });
+    const h2 = createHarness({
+      records: [rec2],
+      idleGraceMs: 500,
+      provisionImpl: (record, toolNames) => new Promise((resolve) => {
+        releaseSecond = () => {
+          toolNames.add(`mcp__${record.serverName}__ping`);
+          resolve();
+        };
+      }),
+    });
+    try {
+      const p2 = h2.controller.ensureProvisioned(rec2);
+      await wait(10);
+      await h2.controller.releaseIfIdle(rec2, { immediate: true, reason: 'disposed', deferIfProvisioning: true });
+      await h2.controller.releaseIfIdle(rec2, { immediate: false, reason: 'deactivate', deferIfProvisioning: true });
+      releaseSecond();
+      await p2;
+      await wait(25);
+      assert.deepEqual(h2.disabledCalls, ['k-session-2'], 'immediate:true 待释放不得被同代次 grace 降级');
+    } finally {
+      h2.dispose();
+    }
+  } finally {
+    h.dispose();
+  }
+});
+
+test('external-provision: beginExternalProvision 等待在途 disable 完成，且期间退场释放被暂缓并兑现', async () => {
+  const rec = alwaysRecord();
+  let finishDisable;
+  let eligible = true;
+  const order = [];
+  const h = createHarness({
+    records: [rec],
+    idleTtlMs: 20,
+    isGovernedByScope: () => true,
+    isEligibleAtStartup: () => eligible,
+    disableImpl: () => new Promise((resolve) => {
+      order.push('disable:start');
+      finishDisable = () => {
+        order.push('disable:end');
+        resolve();
+      };
+    }),
+  });
+  try {
+    assert.equal(h.controller.shouldProvisionAtStartup(rec), true);
+    await h.controller.ensureProvisioned(rec);
+    eligible = false;
+    // 等待旧 TTL 触发 disable（此时阻塞在 disableImpl）
+    await wait(40);
+    assert.deepEqual(order, ['disable:start']);
+
+    // 外部重配开始：必须等待已进入的 disable 完成后才继续，防止与新供给并发操作 Host。
+    let beganDone = false;
+    const beginPromise = h.controller.beginExternalProvision(rec).then(() => {
+      beganDone = true;
+      order.push('external:began');
+    });
+    await wait(15);
+    assert.equal(beganDone, false, '在途 disable 未完成前 beginExternalProvision 不应放行');
+
+    finishDisable();
+    await beginPromise;
+    assert.deepEqual(order, ['disable:start', 'disable:end', 'external:began']);
+
+    // 外部供给与持久化期间，退场释放命中 externalProvisions 暂缓，不得并发 disable。
+    const relDuringExternal = await h.controller.releaseIfIdle(rec, {
+      immediate: true,
+      reason: 'disposed',
+      deferIfProvisioning: true,
+    });
+    assert.deepEqual(relDuringExternal, { released: false, reason: 'inflight' });
+    assert.equal(h.disabledCalls.length, 1);
+
+    // 外部供给成功后 markActive({ preservePendingProvision: true }) + endExternalProvision({ flushRelease: true })
+    h.controller.markActive(rec, { preservePendingProvision: true });
+    h.controller.endExternalProvision(rec, { flushRelease: true });
+    await wait(20);
+    assert.equal(h.disabledCalls.length, 2, '外部供给结束后应兑现期间暂缓的退场释放');
+  } finally {
+    h.dispose();
+  }
+});
+
+test('deleted-record: getRecord 返回 null 时不再回退旧对象启动 TTL 或释放', async () => {
+  const records = [alwaysRecord()];
+  const h = createHarness({ records, idleTtlMs: 25 });
+  try {
+    const stale = records[0];
+    await h.controller.ensureProvisioned(stale);
+    // 模拟连接已被删除
+    records.length = 0;
+
+    h.controller.touchActivity(stale);
+    await wait(50);
+    assert.deepEqual(h.disabledCalls, [], '已删除连接不得再因旧记录触发 TTL disable');
+
+    const res = await h.controller.releaseIfIdle(stale, { immediate: true, reason: 'disposed' });
+    assert.deepEqual(res, { released: false, reason: 'missing-record' });
+  } finally {
+    h.dispose();
+  }
+});
+
+test('in-flight + epoch: always->session 切模式撞上 ensureProvisioned 在途，供给完成后自动释放', async () => {
+  const records = [alwaysRecord()];
+  let releaseProvision;
+  const h = createHarness({
+    records,
+    provisionImpl: (record, toolNames) => new Promise((resolve) => {
+      releaseProvision = () => {
+        toolNames.add(`mcp__${record.serverName}__ping`);
+        resolve();
+      };
+    }),
+  });
+  try {
+    const provPromise = h.controller.ensureProvisioned(records[0]);
+    await wait(10);
+
+    records[0] = { ...records[0], injectionMode: 'session' };
+    const modeRes = await h.controller.onModeChanged(records[0]);
+    assert.equal(modeRes.reason, 'inflight');
+    assert.deepEqual(h.disabledCalls, []);
+
+    releaseProvision();
+    await provPromise;
+    await wait(25);
+    assert.deepEqual(h.disabledCalls, ['k-always'], 'always->session 切模式撞上在途供给后必须补释');
+    assert.equal(h.controller.isDormant(records[0]), true);
+  } finally {
+    h.dispose();
+  }
+});
