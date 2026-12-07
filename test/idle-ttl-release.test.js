@@ -940,3 +940,96 @@ test('batch-ttl: touchActivity 在 externalProvisions 期间不提前计时，en
     h.dispose();
   }
 });
+
+test('concurrency: 释放已在途 + ensureProvisioned 等待 + beginExternalProvision / onModeChanged(always) 三方竞态不活锁且不泄漏 inflight', async () => {
+  // 1. beginExternalProvision 撞上「正在等 releaseQueues 的 ensureProvisioned」
+  const records = [sessionRecord({ args: ['-e', 'old'] })];
+  let finishDisable;
+  const provCalls = [];
+  const h = createHarness({
+    records,
+    disableImpl: () => new Promise((resolve) => {
+      finishDisable = resolve;
+    }),
+    provisionImpl: (record, toolNames) => {
+      provCalls.push(record.args?.[1] ?? '');
+      toolNames.add(`mcp__${record.serverName}__ping`);
+      return Promise.resolve();
+    },
+  });
+  try {
+    await h.controller.ensureProvisioned(records[0]);
+    provCalls.length = 0;
+
+    // 启动异步 disable（占住 releaseQueues）
+    const relPromise = h.controller.releaseIfIdle(records[0], { immediate: true, reason: 'disposed' });
+    await wait(10);
+    assert.equal(typeof finishDisable, 'function');
+
+    // 内部 ensureProvisioned 登记 inflight 并等待 releaseQueues
+    const wakePromise = h.controller.ensureProvisioned(records[0]);
+    await wait(10);
+    assert.equal(h.controller.isProvisioning(records[0]), true);
+
+    // 外部重配进入 beginExternalProvision 并等待 inflight 与 releaseQueues
+    records[0] = sessionRecord({ args: ['-e', 'new'] });
+    const extPromise = h.controller.beginExternalProvision(records[0]);
+    await wait(10);
+
+    // 完成 disable：ensureProvisioned 让出并清理 inflight，beginExternalProvision 顺利推进且绝不活锁
+    finishDisable();
+    const [relRes, wakeRes] = await Promise.race([
+      Promise.all([relPromise, wakePromise, extPromise]).then(([r, w]) => [r, w]),
+      wait(500).then(() => { throw new Error('3-way race livelocked'); }),
+    ]);
+    assert.equal(relRes.released, true);
+    assert.equal(wakeRes?.superseded, true);
+    assert.deepEqual(provCalls, [], '被外部重配抢占的内部供给不得拿旧记录调用 provision');
+
+    h.controller.endExternalProvision(records[0], { flushRelease: false });
+    assert.equal(h.controller.isProvisioning(records[0]), false, 'superseded 后不得泄漏 inflight');
+  } finally {
+    h.dispose();
+  }
+
+  // 2. onModeChanged(always) 同样走 beginExternalProvision，三方竞态不活锁
+  const modeRecs = [sessionRecord()];
+  let finishModeDisable;
+  const modeProvCalls = [];
+  const h2 = createHarness({
+    records: modeRecs,
+    disableImpl: () => new Promise((resolve) => {
+      finishModeDisable = resolve;
+    }),
+    provisionImpl: (record, toolNames) => {
+      modeProvCalls.push(record.injectionMode);
+      toolNames.add(`mcp__${record.serverName}__ping`);
+      return Promise.resolve();
+    },
+  });
+  try {
+    await h2.controller.ensureProvisioned(modeRecs[0]);
+    modeProvCalls.length = 0;
+
+    const relP = h2.controller.releaseIfIdle(modeRecs[0], { immediate: true, reason: 'disposed' });
+    await wait(10);
+    const wakeP = h2.controller.ensureProvisioned(modeRecs[0]);
+    await wait(10);
+
+    modeRecs[0] = { ...modeRecs[0], injectionMode: 'always' };
+    const modeP = h2.controller.onModeChanged(modeRecs[0]);
+    await wait(10);
+
+    finishModeDisable();
+    const [, wakeRes2, modeRes] = await Promise.race([
+      Promise.all([relP, wakeP, modeP]),
+      wait(500).then(() => { throw new Error('3-way onModeChanged livelocked'); }),
+    ]);
+    assert.equal(wakeRes2?.superseded, true);
+    assert.equal(modeRes?.mode, 'always');
+    assert.deepEqual(modeProvCalls, ['always'], '只有切模式后的 always 供给能执行');
+    assert.equal(h2.controller.isProvisioning(modeRecs[0]), false);
+  } finally {
+    h2.dispose();
+  }
+});

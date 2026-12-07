@@ -247,6 +247,9 @@ test('smoke: turn/start only wakes idle-dormant always connections bound to the 
       { id: 'agent-a', session: sessionA },
       { id: 'agent-b', session: sessionB },
     ];
+    let pauseSrvAUpdate = false;
+    let releaseSrvAUpdate = null;
+    let failSrvAUpdateOnce = false;
 
     ctx.provide('tools', {
       definitions: () => [...activeTools].map((name) => ({ name })),
@@ -274,6 +277,13 @@ test('smoke: turn/start only wakes idle-dormant always connections bound to the 
         const cur = loaderEntries.get(id);
         const disabled = patch.disabled ?? cur.options.disabled;
         const cfg = patch.config ?? cur.options.config;
+        if (cfg.serverName === 'srvA' && disabled === false && pauseSrvAUpdate) {
+          await new Promise((resolve) => { releaseSrvAUpdate = resolve; });
+          if (failSrvAUpdateOnce) {
+            failSrvAUpdateOnce = false;
+            throw new Error('simulated srvA pass-1 wake failure');
+          }
+        }
         if (cfg.serverName === 'srvA' && disabled === false) {
           await new Promise((resolve) => setTimeout(resolve, 25));
         }
@@ -366,6 +376,31 @@ test('smoke: turn/start only wakes idle-dormant always connections bound to the 
     agents.push(agentB3);
     await ctx.serial('agent/created', { agent: agentB3, source: 'new' });
     assert.equal(activeTools.has('mcp__srvB__ping'), true, 'agent/created queued behind running reconcile must still await its own workspace pass');
+
+    // 4. Same-workspace queued agent/created: pass 1 for ws-a pauses & fails once (srvA stays dormant);
+    // agent/created for ws-a arrives mid-pass-1 and must NOT resolve at pass-1 end—only after queued pass-2 wakes srvA.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(activeTools.has('mcp__srvA__ping'), false);
+    pauseSrvAUpdate = true;
+    failSrvAUpdateOnce = true;
+    releaseSrvAUpdate = null;
+    ctx.emit('session/event', sessionA, { type: 'turn/start', data: { turn: 3 } });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(typeof releaseSrvAUpdate, 'function', 'pass-1 srvA wake should be paused');
+
+    const agentA2 = { id: 'agent-a2', session: { id: 'sess-a2', header: { cwd: join(tmpDir, 'proj-a') } } };
+    agents.push(agentA2);
+    let serialSettled = false;
+    const serialSameWs = ctx.serial('agent/created', { agent: agentA2, source: 'new' }).then(() => {
+      serialSettled = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(serialSettled, false);
+
+    pauseSrvAUpdate = false;
+    releaseSrvAUpdate();
+    await serialSameWs;
+    assert.equal(activeTools.has('mcp__srvA__ping'), true, 'same-workspace queued agent/created must wait for pass 2 after pass 1 finishes');
 
     await fork.dispose();
     await ctx.fiber.dispose();
@@ -744,6 +779,289 @@ test('smoke: production session disposal during provisioning and always reconfig
     assert.equal(negTools.has('mcp__srvneg__ping'), true, 'negative requestTimeoutMs must still use bounded wait on agent/created');
     await forkNeg.dispose();
     await ctxNeg.fiber.dispose();
+
+    // 5. Bounded timeout actually cuts off a hanging loader.create at budgetMs (requestTimeoutMs: 40)
+    const ctxBound = new Context();
+    const storageBound = makeFakeStorageDomain();
+    const domainBound = await storageBound.open({
+      tables: {
+        connections: {},
+        grants: {},
+        catalog: {},
+        snapshots: {},
+        governance: {},
+        connection_scopes: {},
+        tool_catalog: {},
+        connection_statistics: {},
+        domain_groups: {},
+        tool_injection_overrides: {},
+      },
+    });
+    await domainBound.tables.get('connections').put('conn-hang', {
+      key: 'conn-hang',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'srvhang',
+      serverName: 'srvhang',
+      transport: 'stdio',
+      command: 'node',
+      args: ['-e', ''],
+      env: {},
+      cwd: '',
+      headers: {},
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    await domainBound.tables.get('connection_scopes').put('active', {
+      key: 'active',
+      version: 1,
+      revision: 1,
+      updatedAt: 1000,
+      history: [],
+      bindings: [{ connectionKey: 'conn-hang', global: false, projects: ['ws-hang'] }],
+    });
+    const hangEntries = new Map();
+    const hangAgents = [];
+    ctxBound.provide('tools', {
+      definitions: () => [],
+      register: () => () => {},
+      guard: () => () => {},
+      restrict: () => () => {},
+    });
+    ctxBound.provide('storageDomain', storageBound);
+    ctxBound.provide('loader', {
+      entries: () => [...hangEntries.values()],
+      resolve: (id) => {
+        const found = hangEntries.get(id);
+        if (!found) throw new Error(`missing entry ${id}`);
+        return found;
+      },
+      create: () => new Promise(() => {}),
+      update: async () => {},
+      remove: async () => {},
+      disable: async () => {},
+      enable: async () => {},
+    });
+    ctxBound.provide('workspaceRegistry', {
+      list: () => [{ id: 'ws-hang', path: join(tmpDir, 'proj-hang'), sessionIds: [] }],
+      get: (id) => ({ id }),
+      findByPath: () => null,
+    });
+    ctxBound.provide('agents', {
+      list: () => hangAgents,
+      get: (id) => hangAgents.find((a) => a.id === id),
+    });
+    const forkBound = ctxBound.plugin(plugin, {
+      catalogUrl: '',
+      persistSecrets: false,
+      openBrowser: false,
+      requestTimeoutMs: 40,
+      idleReleaseTtlMs: 80,
+      __sessionToolGrantsDisabled: true,
+      __metricsDisabled: true,
+    });
+    await forkBound;
+    const hangAgent = { id: 'agent-hang', session: { id: 'sess-hang', header: { cwd: join(tmpDir, 'proj-hang') } } };
+    hangAgents.push(hangAgent);
+    const t0 = Date.now();
+    await ctxBound.serial('agent/created', { agent: hangAgent, source: 'new' });
+    const elapsedMs = Date.now() - t0;
+    assert.ok(elapsedMs < 500, `agent/created bounded wait must not hang (elapsed=${elapsedMs}ms)`);
+    await forkBound.dispose();
+    await ctxBound.fiber.dispose();
+  } finally {
+    if (prevDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevDshHome;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('smoke: batch persist failure rollback restores dormant original config and active always TTL', async (t) => {
+  if (!asarStatus.ok || !existsSync(join(DEFAULT_ASAR_DEPS_ROOT, 'node_modules', '@deepseek-ai', 'cordis', 'package.json'))) {
+    t.skip(`app.asar dependencies unavailable: ${asarStatus.reason || 'missing extracted packages'}`);
+    return;
+  }
+
+  const [{ Context }, plugin] = await Promise.all([
+    import('@deepseek-ai/cordis'),
+    import('../lib/index.js'),
+  ]);
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-mcp-batch-rb-'));
+  const prevDshHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = tmpDir;
+
+  const ctx = new Context();
+  try {
+    const baseStorage = makeFakeStorageDomain();
+    let failSecondPut = false;
+    const storage = {
+      async open(schema) {
+        const opened = await baseStorage.open(schema);
+        const connTable = opened.tables.get('connections');
+        const origPut = connTable.put.bind(connTable);
+        connTable.put = async (key, value) => {
+          if (failSecondPut && value?.serverName === 'batchtwo') {
+            throw new Error('simulated storage write failure on batchtwo');
+          }
+          return origPut(key, value);
+        };
+        return opened;
+      },
+    };
+
+    const seededDomain = await baseStorage.open({
+      tables: {
+        connections: {},
+        grants: {},
+        catalog: {},
+        snapshots: {},
+        governance: {},
+        connection_scopes: {},
+        tool_catalog: {},
+        connection_statistics: {},
+        domain_groups: {},
+        tool_injection_overrides: {},
+      },
+    });
+    // batchone: originally dormant (project-scoped to ws-dormant with 0 agents)
+    await seededDomain.tables.get('connections').put('json-batchone', {
+      key: 'json-batchone',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'batchone',
+      serverName: 'batchone',
+      transport: 'stdio',
+      command: 'node',
+      args: ['-e', 'orig'],
+      env: {},
+      cwd: '',
+      headers: {},
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    // batchtwo: originally active global always with short TTL
+    await seededDomain.tables.get('connections').put('json-batchtwo', {
+      key: 'json-batchtwo',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'batchtwo',
+      serverName: 'batchtwo',
+      transport: 'stdio',
+      command: 'node',
+      args: ['-e', 'orig2'],
+      env: {},
+      cwd: '',
+      headers: {},
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    await seededDomain.tables.get('connection_scopes').put('active', {
+      key: 'active',
+      version: 1,
+      revision: 1,
+      updatedAt: 1000,
+      history: [],
+      bindings: [
+        { connectionKey: 'json-batchone', global: false, projects: ['ws-dormant'] },
+        { connectionKey: 'json-batchtwo', global: true, projects: [] },
+      ],
+    });
+
+    const activeTools = new Set();
+    const loaderEntries = new Map();
+    const registeredTools = new Map();
+    ctx.provide('tools', {
+      definitions: () => [...activeTools].map((name) => ({ name })),
+      register: (def) => {
+        if (def?.name) registeredTools.set(def.name, def);
+        return () => registeredTools.delete(def?.name);
+      },
+      guard: () => () => {},
+      restrict: () => () => {},
+    });
+    ctx.provide('storageDomain', storage);
+    ctx.provide('loader', {
+      entries: () => [...loaderEntries.values()],
+      resolve: (id) => {
+        const found = loaderEntries.get(id);
+        if (!found) throw new Error(`missing entry ${id}`);
+        return found;
+      },
+      create: async (entry) => {
+        loaderEntries.set(entry.id, { id: entry.id, options: { name: entry.name, config: entry.config, disabled: entry.disabled } });
+        if (!entry.disabled) activeTools.add(`mcp__${entry.config.serverName}__ping`);
+      },
+      update: async (id, patch) => {
+        const cur = loaderEntries.get(id);
+        const disabled = patch.disabled ?? cur.options.disabled;
+        const cfg = patch.config ?? cur.options.config;
+        loaderEntries.set(id, { id, options: { ...cur.options, config: cfg, disabled } });
+        const toolName = `mcp__${cfg.serverName}__ping`;
+        if (disabled) activeTools.delete(toolName);
+        else activeTools.add(toolName);
+      },
+      remove: async () => {},
+      disable: async () => {},
+      enable: async () => {},
+    });
+    ctx.provide('workspaceRegistry', {
+      list: () => [{ id: 'ws-dormant', path: join(tmpDir, 'proj-dormant'), sessionIds: [] }],
+      get: (id) => ({ id }),
+      findByPath: () => null,
+    });
+    ctx.provide('agents', { list: () => [], get: () => undefined });
+
+    const fork = ctx.plugin(plugin, {
+      catalogUrl: '',
+      persistSecrets: true,
+      openBrowser: false,
+      idleReleaseTtlMs: 70,
+      __sessionToolGrantsDisabled: true,
+      __metricsDisabled: true,
+    });
+    await fork;
+
+    assert.equal(activeTools.has('mcp__batchone__ping'), false, 'batchone should start dormant');
+    assert.equal(activeTools.has('mcp__batchtwo__ping'), true, 'batchtwo should start active');
+
+    // Import batch updating BOTH batchone and batchtwo, failing storage write on batchtwo
+    const importTool = registeredTools.get('mcp_connector_import_json');
+    assert.ok(importTool, 'mcp_connector_import_json must be registered');
+    failSecondPut = true;
+    const importRes = await importTool.execute({
+      json: JSON.stringify({
+        mcpServers: {
+          batchone: { command: 'node', args: ['-e', 'new1'] },
+          batchtwo: { command: 'node', args: ['-e', 'new2'] },
+        },
+      }),
+    });
+    failSecondPut = false;
+    assert.equal(importRes.ok, false, 'batch import failing on second record put must fail and roll back');
+
+    // Verify batchone kept its original config AND stayed dormant (disabled: true)
+    const batchOneEntry = [...loaderEntries.values()].find((e) => e.options?.config?.serverName === 'batchone');
+    assert.ok(batchOneEntry, 'batchone loader entry must exist after rollback');
+    assert.equal(batchOneEntry.options.disabled, true, 'dormant original must remain disabled after rollback');
+    assert.deepEqual(batchOneEntry.options.config.args, ['-e', 'orig'], 'dormant original config must be restored');
+    assert.equal(activeTools.has('mcp__batchone__ping'), false);
+
+    // Verify batchtwo restored original config and its idle TTL still fires cleanly
+    const batchTwoEntry = [...loaderEntries.values()].find((e) => e.options?.config?.serverName === 'batchtwo');
+    assert.deepEqual(batchTwoEntry?.options?.config?.args, ['-e', 'orig2']);
+    assert.equal(activeTools.has('mcp__batchtwo__ping'), true);
+    await new Promise((resolve) => setTimeout(resolve, 110));
+    assert.equal(activeTools.has('mcp__batchtwo__ping'), false, 'active original batchtwo must resume idle TTL after rollback');
+
+    await fork.dispose();
+    await ctx.fiber.dispose();
   } finally {
     if (prevDshHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = prevDshHome;
