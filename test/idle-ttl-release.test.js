@@ -1368,3 +1368,118 @@ test('concurrency: followSuperseded wake retries after external provision skips 
     h.dispose();
   }
 });
+
+test('scope-governed session -> always: losing last session mid-provision flushes release on finish', async () => {
+  const rec = sessionRecord({ key: 'json-gov-mid', serverName: 'govmid' });
+  const records = [rec];
+  let eligible = true;
+  let finishModeProv;
+  let disableCalls = 0;
+  const h = createHarness({
+    records,
+    idleTtlMs: 0,
+    isGovernedByScope: () => true,
+    isEligibleAtStartup: () => eligible,
+    provisionImpl: (_r, toolNames) => new Promise((resolve) => {
+      finishModeProv = () => {
+        toolNames.add('mcp__govmid__ping');
+        resolve();
+      };
+    }),
+    disableImpl: (_r, toolNames) => {
+      disableCalls += 1;
+      toolNames.delete('mcp__govmid__ping');
+      return Promise.resolve();
+    },
+  });
+  try {
+    const alwaysRec = { ...rec, injectionMode: 'always' };
+    records[0] = alwaysRec;
+    const modeP = h.controller.onModeChanged(alwaysRec);
+    await wait(10);
+    assert.equal(typeof finishModeProv, 'function');
+    assert.equal(h.controller.isDeferred(alwaysRec), true, 'deferredKeys must be registered before provision completes');
+
+    // Last session leaves while onModeChanged is awaiting provision.
+    eligible = false;
+    const midRel = await h.controller.releaseIfIdle(alwaysRec, {
+      immediate: true,
+      reason: 'directory',
+      deferIfProvisioning: true,
+    });
+    assert.deepEqual(midRel, { released: false, reason: 'inflight' });
+
+    finishModeProv();
+    await modeP;
+    await wait(20);
+    assert.equal(disableCalls, 1, 'deferred exit release must run automatically once mode-change provision finishes');
+    assert.equal(h.controller.isDormant(alwaysRec), true);
+    assert.equal(h.toolNames.has('mcp__govmid__ping'), false);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('concurrency: followSuperseded wake skips re-provision when workspace eligibility is lost during OAuth barrier', async () => {
+  const rec = alwaysRecord({ key: 'json-sup-inelig', serverName: 'supinelig' });
+  let releaseDisable;
+  let provCalls = 0;
+  let eligible = true;
+  const h = createHarness({
+    records: [rec],
+    idleTtlMs: 30,
+    pollIntervalMs: 5,
+    isGovernedByScope: () => true,
+    isEligibleAtStartup: () => eligible,
+    disableImpl: (_r, toolNames) => new Promise((resolve) => {
+      releaseDisable = () => {
+        toolNames.delete('mcp__supinelig__ping');
+        resolve();
+      };
+    }),
+    provisionImpl: (_r, toolNames) => {
+      provCalls += 1;
+      toolNames.add('mcp__supinelig__ping');
+      return Promise.resolve();
+    },
+  });
+  try {
+    assert.equal(h.controller.shouldProvisionAtStartup(rec), true);
+    await h.controller.ensureProvisioned(rec);
+    provCalls = 0;
+    await wait(45);
+    assert.equal(typeof releaseDisable, 'function');
+
+    const wakeP = h.controller.ensureProvisioned(rec, {
+      followSuperseded: true,
+      verifyEligibility: true,
+      timeoutMs: 200,
+    });
+    await wait(10);
+    const extP = h.controller.beginExternalProvision(rec);
+    await wait(10);
+
+    // Last session leaves during the barrier while OAuth + wake are waiting on disable.
+    eligible = false;
+    const exitRel = await h.controller.releaseIfIdle(rec, {
+      immediate: true,
+      reason: 'directory',
+      deferIfProvisioning: true,
+    });
+    assert.deepEqual(exitRel, { released: false, reason: 'inflight' });
+
+    releaseDisable();
+    await extP;
+    assert.equal(h.controller.isDormant(rec), true);
+    h.controller.endExternalProvision(rec, { flushRelease: false });
+
+    const wakeRes = await wakeP;
+    assert.equal(wakeRes.skipped, true);
+    assert.equal(wakeRes.reason, 'ineligible');
+    assert.equal(provCalls, 0, 'superseded retry must NOT re-provision an ineligible connection');
+    assert.equal(h.controller.isDormant(rec), true);
+    assert.equal(h.toolNames.has('mcp__supinelig__ping'), false);
+  } finally {
+    h.dispose();
+  }
+});
