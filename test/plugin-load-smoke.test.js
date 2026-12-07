@@ -407,9 +407,8 @@ test('smoke: turn/start only wakes idle-dormant always connections bound to the 
     await serialSameWs;
     assert.equal(activeTools.has('mcp__srvA__ping'), true, 'same-workspace queued agent/created must wait for pass 2 after pass 1 finishes');
 
-    // 5. Same-workspace turn/start colliding with in-flight idle-ttl disable must NOT be dropped:
-    // keep srvA's idle-ttl disable paused before dormantKeys.add, fire turn/start on sessionB (must not wake srvA),
-    // fire turn/start on sessionA mid-disable, then release disable and verify srvA re-provisions automatically.
+    // 5a. Unrelated workspace (sessionB) turn/start colliding with srvA's in-flight idle-ttl disable
+    // must NOT wake srvA after disable finishes.
     pauseSrvADisable = true;
     releaseSrvADisable = null;
     await new Promise((resolve) => setTimeout(resolve, 110));
@@ -417,12 +416,27 @@ test('smoke: turn/start only wakes idle-dormant always connections bound to the 
     loaderEvents.length = 0;
     ctx.emit('session/event', sessionB, { type: 'turn/start', data: { turn: 4 } });
     await new Promise((resolve) => setTimeout(resolve, 15));
-    assert.equal(
-      loaderEvents.some((e) => e.id.includes('conn-a')),
-      false,
-      'unrelated sessionB turn/start must not touch in-flight disabling srvA',
+    pauseSrvADisable = false;
+    releaseSrvADisable();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(activeTools.has('mcp__srvA__ping'), false, 'unrelated sessionB turn/start must leave srvA dormant after disable completes');
+    assert.deepEqual(
+      loaderEvents.filter((e) => e.id.includes('conn-a')).map((e) => e.disabled),
+      [true],
+      'unrelated sessionB turn/start must not queue enable(false) for srvA',
     );
-    ctx.emit('session/event', sessionA, { type: 'turn/start', data: { turn: 4 } });
+
+    // 5b. Same-workspace (sessionA) turn/start colliding with srvA's in-flight idle-ttl disable
+    // must be retained and automatically re-provision srvA after disable completes (no second wake event).
+    ctx.emit('session/event', sessionA, { type: 'turn/start', data: { turn: 5 } });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(activeTools.has('mcp__srvA__ping'), true);
+    pauseSrvADisable = true;
+    releaseSrvADisable = null;
+    await new Promise((resolve) => setTimeout(resolve, 110));
+    assert.equal(typeof releaseSrvADisable, 'function', 'srvA idle-ttl disable must be paused in flight for 5b');
+    loaderEvents.length = 0;
+    ctx.emit('session/event', sessionA, { type: 'turn/start', data: { turn: 6 } });
     await new Promise((resolve) => setTimeout(resolve, 15));
     pauseSrvADisable = false;
     releaseSrvADisable();
@@ -433,6 +447,30 @@ test('smoke: turn/start only wakes idle-dormant always connections bound to the 
       srvAEvents.map((e) => e.disabled),
       [true, false],
       `srvA must finish disable(true) then re-enable(false) from the in-flight wake; events=${JSON.stringify(srvAEvents)}`,
+    );
+
+    // 5c. Serial agent/created in ws-a colliding with srvA's in-flight idle-ttl disable
+    // must wait for disable(true) -> enable(false) before resolving.
+    pauseSrvADisable = true;
+    releaseSrvADisable = null;
+    await new Promise((resolve) => setTimeout(resolve, 110));
+    assert.equal(typeof releaseSrvADisable, 'function', 'srvA idle-ttl disable must be paused in flight for 5c');
+    loaderEvents.length = 0;
+    const agentA3 = { id: 'agent-a3', session: { id: 'sess-a3', header: { cwd: join(tmpDir, 'proj-a') } } };
+    agents.push(agentA3);
+    let agentA3Settled = false;
+    const agentA3Promise = ctx.serial('agent/created', { agent: agentA3, source: 'new' }).then(() => {
+      agentA3Settled = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(agentA3Settled, false, 'serial agent/created must wait while srvA disable + re-provision is pending');
+    pauseSrvADisable = false;
+    releaseSrvADisable();
+    await agentA3Promise;
+    assert.equal(activeTools.has('mcp__srvA__ping'), true, 'srvA must be provisioned when serial agent/created resolves');
+    assert.deepEqual(
+      loaderEvents.filter((e) => e.id.includes('conn-a')).map((e) => e.disabled),
+      [true, false],
     );
 
     await fork.dispose();

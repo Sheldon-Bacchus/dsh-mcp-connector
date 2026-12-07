@@ -1172,6 +1172,22 @@ test('releasingReason and noteTurnActivity: expose in-flight idle-ttl disable an
     const settled = await h.controller.notifyCallSettled(rec);
     assert.equal(settled.released, false);
     assert.equal(disableCalls, 1, 'noteTurnActivity must cancel pending idle-ttl so call settlement does not disable');
+
+    // Queued-but-not-started window: notifyCallSettled deletes pendingReleases and enqueues idle-ttl before disable starts;
+    // noteTurnActivity arriving right then (disableCalls unchanged, releasingReason===null) must still bump epoch and abort disable.
+    inFlight.set(rec.key, 1);
+    await wait(65);
+    assert.equal(disableCalls, 1);
+    inFlight.set(rec.key, 0);
+    const settledQueuedPromise = h.controller.notifyCallSettled(rec);
+    assert.equal(disableCalls, 1, 'queued idle-ttl must not have entered disable synchronously yet');
+    assert.equal(h.controller.releasingReason(rec), null);
+    h.controller.noteTurnActivity(rec);
+    const settledQueued = await settledQueuedPromise;
+    assert.equal(settledQueued.released, false);
+    assert.equal(disableCalls, 1, 'noteTurnActivity during queued-but-not-started window must abort idle-ttl disable');
+    assert.equal(h.controller.isDormant(rec), false);
+    assert.equal(h.controller.isIdleDormant(rec), false);
   } finally {
     h.dispose();
   }
