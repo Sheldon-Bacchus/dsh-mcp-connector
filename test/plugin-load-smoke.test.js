@@ -1377,3 +1377,221 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('smoke: OAuth token refresh colliding with in-flight idle-ttl disable does not wake dormant connection', async (t) => {
+  if (!asarStatus.ok || !existsSync(join(DEFAULT_ASAR_DEPS_ROOT, 'node_modules', '@deepseek-ai', 'cordis', 'package.json'))) {
+    t.skip(`app.asar dependencies unavailable: ${asarStatus.reason || 'missing extracted packages'}`);
+    return;
+  }
+
+  const [{ Context }, plugin] = await Promise.all([
+    import('@deepseek-ai/cordis'),
+    import('../lib/index.js'),
+  ]);
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-mcp-smoke-oauth-ttl-'));
+  const prevDshHome = process.env.DSH_HOME;
+  const origFetch = globalThis.fetch;
+  process.env.DSH_HOME = tmpDir;
+
+  try {
+    const ctx = new Context();
+    const storage = makeFakeStorageDomain();
+    const seededDomain = await storage.open({
+      tables: {
+        connections: {},
+        grants: {},
+        catalog: {},
+        snapshots: {},
+        governance: {},
+        connection_scopes: {},
+        tool_catalog: {},
+        connection_statistics: {},
+        domain_groups: {},
+        tool_injection_overrides: {},
+      },
+    });
+    const now = Date.now();
+    const grantKey = 'grant:default:ttl-race';
+    await seededDomain.tables.get('grants').put(grantKey, {
+      key: grantKey,
+      issuer: 'https://oauth.example.test',
+      clientId: 'client-1',
+      tokenEndpointAuthMethod: 'none',
+      scope: 'mcp:tools',
+      account: 'default',
+      accessToken: 'tok-old',
+      accessTokenExpiresAt: now + 1_230,
+      refreshToken: 'ref-old',
+      authorizedResources: ['https://mcp.example.test/mcp'],
+      connectorIds: ['__json__'],
+      updatedAt: now - 5_000,
+    });
+    await seededDomain.tables.get('connections').put('conn-oauth', {
+      key: 'conn-oauth',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'oauthsrv',
+      serverName: 'oauthsrv',
+      transport: 'streamable-http',
+      url: 'https://mcp.example.test/mcp',
+      headers: {},
+      auth: { mode: 'oauth', grantKey },
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    await seededDomain.tables.get('connection_scopes').put('active', {
+      key: 'active',
+      version: 1,
+      revision: 1,
+      updatedAt: 1000,
+      history: [],
+      bindings: [
+        { connectionKey: 'conn-oauth', global: false, projects: ['ws-oauth'] },
+      ],
+    });
+
+    const activeTools = new Set();
+    const loaderEvents = [];
+    const loaderEntries = new Map();
+    const sessionOauth = { id: 'sess-oauth', header: { cwd: join(tmpDir, 'proj-oauth') } };
+    const agents = [{ id: 'agent-oauth', session: sessionOauth }];
+    let pauseDisable = false;
+    let releaseDisable = null;
+    let tokenRefreshCount = 0;
+
+    globalThis.fetch = async (url) => {
+      const textUrl = String(url);
+      if (textUrl.includes('/.well-known/oauth-authorization-server')) {
+        return new Response(JSON.stringify({
+          issuer: 'https://oauth.example.test',
+          authorization_endpoint: 'https://oauth.example.test/authorize',
+          token_endpoint: 'https://oauth.example.test/token',
+          registration_endpoint: 'https://oauth.example.test/register',
+          revocation_endpoint: 'https://oauth.example.test/revoke',
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (textUrl === 'https://oauth.example.test/token') {
+        tokenRefreshCount += 1;
+        return new Response(JSON.stringify({
+          access_token: 'tok-new',
+          refresh_token: 'ref-new',
+          expires_in: 3600,
+          token_type: 'Bearer',
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      throw new Error(`unexpected fetch url: ${textUrl}`);
+    };
+
+    ctx.provide('tools', {
+      definitions: () => [...activeTools].map((name) => ({ name })),
+      register: () => () => {},
+      guard: () => () => {},
+      restrict: () => () => {},
+    });
+    ctx.provide('storageDomain', storage);
+    ctx.provide('loader', {
+      entries: () => [...loaderEntries.values()],
+      resolve: (id) => {
+        const found = loaderEntries.get(id);
+        if (!found) throw new Error(`missing entry ${id}`);
+        return found;
+      },
+      create: async (entry) => {
+        loaderEntries.set(entry.id, { id: entry.id, options: { name: entry.name, config: entry.config, disabled: entry.disabled } });
+        loaderEvents.push({ op: 'create', id: entry.id, disabled: entry.disabled, auth: entry.config?.headers?.Authorization ?? null });
+        if (!entry.disabled) activeTools.add('mcp__oauthsrv__ping');
+      },
+      update: async (id, patch) => {
+        const cur = loaderEntries.get(id);
+        const disabled = patch.disabled ?? cur.options.disabled;
+        if (disabled && pauseDisable) {
+          await new Promise((resolve) => { releaseDisable = resolve; });
+        }
+        const nextConfig = patch.config ?? cur.options.config;
+        loaderEntries.set(id, { id, options: { ...cur.options, config: nextConfig, disabled } });
+        loaderEvents.push({ op: 'update', id, disabled, auth: nextConfig?.headers?.Authorization ?? null });
+        if (disabled) activeTools.delete('mcp__oauthsrv__ping');
+        else activeTools.add('mcp__oauthsrv__ping');
+      },
+      remove: async (id) => {
+        loaderEntries.delete(id);
+        activeTools.delete('mcp__oauthsrv__ping');
+      },
+      disable: async () => {},
+      enable: async () => {},
+    });
+    ctx.provide('workspaceRegistry', {
+      list: () => [
+        { id: 'ws-oauth', path: join(tmpDir, 'proj-oauth'), sessionIds: ['agent-oauth', 'sess-oauth'] },
+      ],
+      get: (id) => ({ id }),
+      findByPath: () => null,
+    });
+    ctx.provide('agents', {
+      list: () => agents,
+      get: (id) => agents.find((a) => a.id === id),
+    });
+
+    const fork = ctx.plugin(plugin, {
+      catalogUrl: '',
+      persistSecrets: true,
+      openBrowser: false,
+      deferAlwaysUntilWorkspace: true,
+      idleReleaseTtlMs: 80,
+      refreshSkewMs: 1_000,
+      __sessionToolGrantsDisabled: true,
+      __metricsDisabled: true,
+    });
+    await fork;
+    assert.equal(activeTools.has('mcp__oauthsrv__ping'), true, 'oauthsrv must start active for ws-oauth');
+
+    // Pause idle-ttl disable while in flight, before dormantKeys is marked.
+    pauseDisable = true;
+    releaseDisable = null;
+    await new Promise((resolve) => setTimeout(resolve, 110));
+    assert.equal(typeof releaseDisable, 'function', 'idle-ttl disable must be paused in flight');
+    loaderEvents.length = 0;
+
+    // Wait for scheduled OAuth refresh to fetch new token and hit beginExternalProvision(record).
+    const deadline = Date.now() + 1_500;
+    while (tokenRefreshCount === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.equal(tokenRefreshCount, 1, 'scheduled OAuth refresh must have executed while disable was paused');
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.deepEqual(loaderEvents, [], 'refresh must wait for in-flight disable before touching loader');
+
+    // Release disable; OAuth refresh must re-check isDormant and NOT re-wake the connection.
+    pauseDisable = false;
+    releaseDisable();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.equal(activeTools.has('mcp__oauthsrv__ping'), false, 'OAuth refresh must not wake connection that finished TTL disable');
+    assert.deepEqual(
+      loaderEvents.map((e) => e.disabled),
+      [true],
+      `OAuth refresh colliding with TTL disable must only record disable(true), got ${JSON.stringify(loaderEvents)}`,
+    );
+    const updatedGrant = await seededDomain.tables.get('grants').get(grantKey);
+    assert.equal(updatedGrant.accessToken, 'tok-new', 'refreshed token must still be persisted');
+
+    // Subsequent workspace activity wakes it cleanly with the refreshed token.
+    ctx.emit('session/event', sessionOauth, { type: 'turn/start', data: { turn: 2 } });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(activeTools.has('mcp__oauthsrv__ping'), true);
+    const lastEvent = loaderEvents.at(-1);
+    assert.equal(lastEvent.disabled, false);
+    assert.equal(lastEvent.auth, 'Bearer tok-new');
+
+    await fork.dispose();
+    await ctx.fiber.dispose();
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevDshHome;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

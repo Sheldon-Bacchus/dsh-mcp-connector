@@ -1192,3 +1192,61 @@ test('releasingReason and noteTurnActivity: expose in-flight idle-ttl disable an
     h.dispose();
   }
 });
+
+test('timeout: slow releaseQueues disable does not exhaust ensureProvisioned budget, while hung release is bounded', async () => {
+  const rec = alwaysRecord({ key: 'json-slow-rel', serverName: 'slowrel' });
+  let disableCalls = 0;
+  let provisionCalls = 0;
+  let hangDisable = false;
+  const h = createHarness({
+    records: [rec],
+    idleTtlMs: 30,
+    pollIntervalMs: 5,
+    disableImpl: async (_record, toolNames) => {
+      disableCalls += 1;
+      if (hangDisable) return new Promise(() => {});
+      await wait(70);
+      toolNames.delete('mcp__slowrel__ping');
+    },
+    provisionImpl: async (_record, toolNames) => {
+      provisionCalls += 1;
+      if (provisionCalls >= 2) {
+        await wait(15);
+      }
+      toolNames.add('mcp__slowrel__ping');
+    },
+  });
+  try {
+    await h.controller.ensureProvisioned(rec);
+    assert.equal(provisionCalls, 1);
+
+    // Wait for idle-ttl to enter 70ms disable (longer than ensureProvisioned timeoutMs: 45).
+    await wait(45);
+    assert.equal(disableCalls, 1);
+    assert.equal(h.controller.releasingReason(rec), 'idle-ttl');
+
+    const wakeRes = await h.controller.ensureProvisioned(rec, { timeoutMs: 45 });
+    assert.equal(wakeRes.provisioned, true);
+    assert.equal(wakeRes.toolCount, 1);
+    assert.equal(provisionCalls, 2);
+    assert.equal(h.controller.isDormant(rec), false);
+    assert.equal(h.controller.isIdleDormant(rec), false);
+
+    // Wait past any potential late-disable window to confirm no spurious re-disable fired.
+    await wait(25);
+    assert.equal(disableCalls, 1);
+
+    // Now simulate a truly hung release; bounded by releaseTimeoutMs without calling provision.
+    hangDisable = true;
+    await wait(45);
+    assert.equal(disableCalls, 2);
+    await assert.rejects(
+      () => h.controller.ensureProvisioned(rec, { timeoutMs: 45, releaseTimeoutMs: 30 }),
+      /Timed out after 30ms waiting for release/,
+    );
+    assert.equal(provisionCalls, 2, 'hung release timeout must not start provision concurrently');
+    assert.equal(h.controller.isProvisioning(rec), false, 'hung release timeout must clear inflight');
+  } finally {
+    h.dispose();
+  }
+});
