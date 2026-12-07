@@ -1510,3 +1510,32 @@ test('runtime-imported project-scoped always connection registers deferredKeys o
     h.dispose();
   }
 });
+
+test('syncScopeGovernance clears stale deferredKeys in shouldProvisionAtStartup and onModeChanged(session)', async () => {
+  const records = [alwaysRecord({ key: 'json-sync-clear', serverName: 'syncclear' })];
+  let governed = true;
+  const h = createHarness({
+    records,
+    idleTtlMs: 0,
+    isGovernedByScope: () => governed,
+    isEligibleAtStartup: () => true,
+  });
+  try {
+    assert.equal(h.controller.shouldProvisionAtStartup(records[0]), true);
+    assert.equal(h.controller.isDeferred(records[0]), true);
+
+    governed = false;
+    assert.equal(h.controller.shouldProvisionAtStartup(records[0]), true);
+    assert.equal(h.controller.isDeferred(records[0]), false, 'shouldProvisionAtStartup must clear deferredKeys when no longer governed');
+
+    governed = true;
+    assert.equal(h.controller.shouldProvisionAtStartup(records[0]), true);
+    assert.equal(h.controller.isDeferred(records[0]), true);
+
+    records[0] = { ...records[0], injectionMode: 'session' };
+    await h.controller.onModeChanged(records[0]);
+    assert.equal(h.controller.isDeferred(records[0]), false, 'onModeChanged(session) must clear stale deferredKeys');
+  } finally {
+    h.dispose();
+  }
+});

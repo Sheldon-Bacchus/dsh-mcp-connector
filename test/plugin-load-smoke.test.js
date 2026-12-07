@@ -2375,3 +2375,160 @@ test('smoke: runtime-imported project-scoped always connection reclaims on sessi
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('smoke: last session exiting BEFORE first-time runtime import finishes still reclaims with idleReleaseTtlMs=0', async (t) => {
+  if (!asarStatus.ok || !existsSync(join(DEFAULT_ASAR_DEPS_ROOT, 'node_modules', '@deepseek-ai', 'cordis', 'package.json'))) {
+    t.skip(`app.asar dependencies unavailable: ${asarStatus.reason || 'missing extracted packages'}`);
+    return;
+  }
+
+  const [{ Context }, plugin] = await Promise.all([
+    import('@deepseek-ai/cordis'),
+    import('../lib/index.js'),
+  ]);
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-mcp-smoke-early-exit-import-'));
+  const prevDshHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = tmpDir;
+
+  try {
+    const ctx = new Context();
+    const storage = makeFakeStorageDomain();
+    await storage.open({
+      tables: {
+        connections: {},
+        grants: {},
+        catalog: {},
+        snapshots: {},
+        governance: {},
+        connection_scopes: {},
+        tool_catalog: {},
+        connection_statistics: {},
+        domain_groups: {},
+        tool_injection_overrides: {},
+      },
+    });
+
+    const activeTools = new Set();
+    const loaderEntries = new Map();
+    const loaderEvents = [];
+    const registeredTools = new Map();
+    const sessionA = { id: 'sess-a', header: { cwd: join(tmpDir, 'proj-a') } };
+    const agentA = { id: 'agent-a', session: sessionA };
+    const agents = [agentA];
+    let releaseSlowCreate = null;
+
+    ctx.provide('tools', {
+      definitions: () => [...activeTools].map((name) => ({ name })),
+      register: (def) => {
+        if (def?.name) registeredTools.set(def.name, def);
+        return () => {};
+      },
+      guard: () => () => {},
+      restrict: () => () => {},
+    });
+    ctx.provide('storageDomain', storage);
+    ctx.provide('loader', {
+      entries: () => [...loaderEntries.values()],
+      resolve: (id) => {
+        const found = loaderEntries.get(id);
+        if (!found) throw new Error(`missing entry ${id}`);
+        return found;
+      },
+      create: async (entry) => {
+        if (entry?.config?.serverName === 'slowimport') {
+          await new Promise((resolve) => { releaseSlowCreate = resolve; });
+        }
+        loaderEntries.set(entry.id, { id: entry.id, options: { name: entry.name, config: entry.config, disabled: entry.disabled } });
+        loaderEvents.push({ op: 'create', id: entry.id, serverName: entry.config.serverName, disabled: entry.disabled });
+        if (!entry.disabled) activeTools.add(`mcp__${entry.config.serverName}__ping`);
+      },
+      update: async (id, patch) => {
+        const cur = loaderEntries.get(id);
+        const disabled = patch.disabled ?? cur.options.disabled;
+        const cfg = patch.config ?? cur.options.config;
+        loaderEntries.set(id, { id, options: { ...cur.options, config: cfg, disabled } });
+        loaderEvents.push({ op: 'update', id, serverName: cfg.serverName, disabled });
+        const toolName = `mcp__${cfg.serverName}__ping`;
+        if (disabled) activeTools.delete(toolName);
+        else activeTools.add(toolName);
+      },
+      remove: async (id) => {
+        const cur = loaderEntries.get(id);
+        loaderEntries.delete(id);
+        if (cur?.options?.config?.serverName) {
+          activeTools.delete(`mcp__${cur.options.config.serverName}__ping`);
+        }
+      },
+      disable: async () => {},
+      enable: async () => {},
+    });
+    ctx.provide('workspaceRegistry', {
+      list: () => [
+        { id: 'ws-a', path: join(tmpDir, 'proj-a'), sessionIds: ['agent-a', 'sess-a'] },
+        { id: 'ws-b', path: join(tmpDir, 'proj-b'), sessionIds: [] },
+      ],
+      get: (id) => (id === 'ws-a' || id === 'ws-b' ? { id } : null),
+      findByPath: () => null,
+    });
+    ctx.provide('agents', {
+      list: () => agents,
+      get: (id) => agents.find((a) => a.id === id),
+    });
+
+    const fork = ctx.plugin(plugin, {
+      catalogUrl: '',
+      persistSecrets: false,
+      openBrowser: false,
+      deferAlwaysUntilWorkspace: true,
+      idleReleaseTtlMs: 0,
+      __sessionToolGrantsDisabled: true,
+      __metricsDisabled: true,
+    });
+    await fork;
+
+    const importTool = registeredTools.get('mcp_connector_import_json');
+    assert.ok(importTool, 'mcp_connector_import_json must be registered');
+
+    const importPromise = importTool.execute({
+      json: JSON.stringify({
+        mcpServers: {
+          slowimport: { command: 'node', args: ['-e', 'slow'] },
+        },
+      }),
+      scope: 'project',
+      workspaceId: 'ws-a',
+    });
+
+    const deadline = Date.now() + 2000;
+    while (!releaseSlowCreate && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(typeof releaseSlowCreate, 'function', 'import must enter loader.create before persistRecord');
+
+    // Last ws-a session exits BEFORE slowimport is persisted into state.connections.
+    ctx.emit('session/event', sessionA, { type: 'working-directory/change', data: { cwd: join(tmpDir, 'proj-b') } });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    releaseSlowCreate();
+    const importRes = await importPromise;
+    assert.equal(importRes.ok, true);
+
+    assert.equal(
+      activeTools.has('mcp__slowimport__ping'),
+      false,
+      'first-time project import must reclaim immediately when last session exited before commit',
+    );
+    assert.deepEqual(
+      loaderEvents.filter((e) => e.serverName === 'slowimport').map((e) => e.disabled),
+      [false, true],
+    );
+
+    await fork.dispose();
+    await ctx.fiber.dispose();
+  } finally {
+    if (prevDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevDshHome;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
