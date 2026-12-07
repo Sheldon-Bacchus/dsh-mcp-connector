@@ -939,6 +939,8 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
     const baseStorage = makeFakeStorageDomain();
     let failPutServer = null;
     let connStorageTable = null;
+    let snapStorageTable = null;
+    let seenImportSnapshotKey = null;
     let pauseBatchTwoDisable = false;
     let releaseBatchTwoDisable = null;
     const storage = {
@@ -946,9 +948,14 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
         const opened = await baseStorage.open(schema);
         const connTable = opened.tables.get('connections');
         connStorageTable = connTable;
+        snapStorageTable = opened.tables.get('snapshots');
         const origPut = connTable.put.bind(connTable);
         connTable.put = async (key, value) => {
           if (failPutServer && value?.serverName === failPutServer) {
+            const importSnapEntry = snapStorageTable
+              ? [...snapStorageTable.entries()].findLast(([, snap]) => snap?.reason === 'import')
+              : null;
+            seenImportSnapshotKey = importSnapEntry ? importSnapEntry[0] : null;
             const target = failPutServer;
             failPutServer = null;
             throw new Error(`simulated storage write failure on ${target}`);
@@ -1164,6 +1171,7 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
     const origBatchTwo = structuredClone(await connStorageTable.get('json-batchtwo'));
 
     failPutServer = 'batchthree';
+    seenImportSnapshotKey = null;
     const importRes = await importTool.execute({
       json: JSON.stringify({
         mcpServers: {
@@ -1174,10 +1182,18 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
       }),
     });
     failPutServer = null;
+    const batchImportSnapKey = seenImportSnapshotKey;
+    seenImportSnapshotKey = null;
     assert.equal(importRes.ok, false, 'batch import failing on batchthree storage write must roll back');
+    assert.ok(batchImportSnapKey, 'batch import must create an import recovery snapshot before failing');
+    assert.equal(
+      await snapStorageTable.get(batchImportSnapKey),
+      undefined,
+      'clean batch import rollback must delete its created recovery snapshot from storage',
+    );
     const snapsAfterBatchImport = await snapshotTool.execute({ action: 'list' });
     assert.deepEqual(
-      snapsAfterBatchImport.detail.items.filter((item) => item.reason === 'import'),
+      snapsAfterBatchImport.detail.items.filter((item) => item.id === batchImportSnapKey || item.reason === 'import'),
       [],
       'clean batch import rollback must discard recovery snapshot (rollbackErrors.length === 0)',
     );
@@ -1212,7 +1228,9 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
     await new Promise((resolve) => setTimeout(resolve, 95));
     assert.equal(typeof releaseBatchTwoDisable, 'function', 'batchtwo TTL disable must be paused in flight');
 
+    const beforeRaceBatchTwo = structuredClone(await connStorageTable.get('json-batchtwo'));
     failPutServer = 'batchtwo';
+    seenImportSnapshotKey = null;
     const raceImportPromise = importTool.execute({
       json: JSON.stringify({
         mcpServers: {
@@ -1225,14 +1243,22 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
     releaseBatchTwoDisable();
     const raceImportRes = await raceImportPromise;
     failPutServer = null;
+    const raceImportSnapKey = seenImportSnapshotKey;
+    seenImportSnapshotKey = null;
     assert.equal(raceImportRes.ok, false);
+    assert.ok(raceImportSnapKey, 'race import must create an import recovery snapshot before failing');
+    assert.equal(
+      await snapStorageTable.get(raceImportSnapKey),
+      undefined,
+      'clean race import rollback must delete its created recovery snapshot from storage',
+    );
     const snapsAfterRaceImport = await snapshotTool.execute({ action: 'list' });
     assert.deepEqual(
-      snapsAfterRaceImport.detail.items.filter((item) => item.reason === 'import'),
+      snapsAfterRaceImport.detail.items.filter((item) => item.id === raceImportSnapKey || item.reason === 'import'),
       [],
       'clean race import rollback must discard recovery snapshot (rollbackErrors.length === 0)',
     );
-    assertRestoredRecordMatches(await connStorageTable.get('json-batchtwo'), origBatchTwo);
+    assertRestoredRecordMatches(await connStorageTable.get('json-batchtwo'), beforeRaceBatchTwo);
     assert.equal(activeTools.has('mcp__batchtwo__ping'), true, 'rolled-back active batchtwo must be online');
     await new Promise((resolve) => setTimeout(resolve, 110));
     assert.equal(activeTools.has('mcp__batchtwo__ping'), false, 'rolled-back active batchtwo must clear dormantKeys and resume TTL');
@@ -1246,18 +1272,20 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
       }),
     });
     assert.equal(okImport.ok, true);
-    const origBatchThree = structuredClone(await connStorageTable.get('json-batchthree'));
     await new Promise((resolve) => setTimeout(resolve, 110));
     assert.equal(activeTools.has('mcp__batchthree__ping'), false, 'batchthree should go idle-dormant before snapshot restore test');
 
-    // One-shot failure on batchtwo's restore write: fails snapshot restore, then batchtwo's rollback write succeeds!
+    // Capture per-transaction baselines immediately before snapshot restore, then inject one-shot failure on batchtwo:
+    const beforeSnapBatchOne = structuredClone(await connStorageTable.get('json-batchone'));
+    const beforeSnapBatchTwo = structuredClone(await connStorageTable.get('json-batchtwo'));
+    const beforeSnapBatchThree = structuredClone(await connStorageTable.get('json-batchthree'));
     failPutServer = 'batchtwo';
     const snapRestore = await snapshotTool.execute({ action: 'restore', snapshotId: 'snap-remove-three' });
     failPutServer = null;
     assert.equal(snapRestore.ok, false, 'snapshot restore failing on batchtwo put must fail and roll back');
-    assertRestoredRecordMatches(await connStorageTable.get('json-batchone'), origBatchOne);
-    assertRestoredRecordMatches(await connStorageTable.get('json-batchtwo'), origBatchTwo);
-    assertRestoredRecordMatches(await connStorageTable.get('json-batchthree'), origBatchThree);
+    assertRestoredRecordMatches(await connStorageTable.get('json-batchone'), beforeSnapBatchOne);
+    assertRestoredRecordMatches(await connStorageTable.get('json-batchtwo'), beforeSnapBatchTwo);
+    assertRestoredRecordMatches(await connStorageTable.get('json-batchthree'), beforeSnapBatchThree);
 
     const batchThreeEntry = [...loaderEntries.values()].find((e) => e.options?.config?.serverName === 'batchthree');
     assert.ok(batchThreeEntry, 'removed dormant batchthree must be recreated on snapshot rollback');
