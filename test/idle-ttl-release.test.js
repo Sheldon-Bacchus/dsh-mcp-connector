@@ -1090,10 +1090,39 @@ test('timeout: ensureProvisioned 挂起在 provision() 时按 timeoutMs 截断�
     ]);
     h.controller.endExternalProvision(rec, { flushRelease: false });
 
-    // 被放弃的 provision 迟到完成时，若连接仍休眠应补做 disable
-    resolveHungProvision();
-    await wait(20);
-    assert.deepEqual(h.disabledCalls, ['k-always']);
+    // 被放弃的 provision 迟到完成时，若连接仍休眠应经 releaseQueues 补做 disable，且外部重配会等待这次 disable
+    let finishLateDisable;
+    const hLate = createHarness({
+      records: [rec],
+      provisionImpl: () => new Promise((resolve) => {
+        resolveHungProvision = resolve;
+      }),
+      disableImpl: () => new Promise((resolve) => {
+        finishLateDisable = resolve;
+      }),
+    });
+    try {
+      await assert.rejects(
+        () => hLate.controller.ensureProvisioned(rec, { timeoutMs: 35 }),
+        /Timed out after 35ms provisioning/,
+      );
+      resolveHungProvision();
+      await wait(15);
+      assert.equal(typeof finishLateDisable, 'function', '迟到补停用应已进入 disable');
+
+      let extDone = false;
+      const extAfterLate = hLate.controller.beginExternalProvision(rec).then(() => {
+        extDone = true;
+      });
+      await wait(15);
+      assert.equal(extDone, false, '迟到补停用未完成前，beginExternalProvision 不得并发进入');
+
+      finishLateDisable();
+      await extAfterLate;
+      hLate.controller.endExternalProvision(rec, { flushRelease: false });
+    } finally {
+      hLate.dispose();
+    }
   } finally {
     h.dispose();
   }

@@ -938,14 +938,18 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
   try {
     const baseStorage = makeFakeStorageDomain();
     let failPutServer = null;
+    let connStorageTable = null;
     const storage = {
       async open(schema) {
         const opened = await baseStorage.open(schema);
         const connTable = opened.tables.get('connections');
+        connStorageTable = connTable;
         const origPut = connTable.put.bind(connTable);
         connTable.put = async (key, value) => {
           if (failPutServer && value?.serverName === failPutServer) {
-            throw new Error(`simulated storage write failure on ${failPutServer}`);
+            const target = failPutServer;
+            failPutServer = null;
+            throw new Error(`simulated storage write failure on ${target}`);
           }
           return origPut(key, value);
         };
@@ -1055,7 +1059,7 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
       updatedAt: 1000,
       history: [],
       bindings: [
-        { connectionKey: 'json-batchone', global: true, projects: [] },
+        { connectionKey: 'json-batchone', global: false, projects: ['ws-one'] },
         { connectionKey: 'json-batchtwo', global: false, projects: ['ws-live'] },
       ],
     });
@@ -1063,6 +1067,8 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
     const activeTools = new Set();
     const loaderEntries = new Map();
     const registeredTools = new Map();
+    const sessionOne = { id: 'sess-one', header: { cwd: join(tmpDir, 'proj-one') } };
+    const agentOne = { id: 'agent-one', session: sessionOne };
     const sessionLive = { id: 'sess-live', header: { cwd: join(tmpDir, 'proj-live') } };
     const agentLive = { id: 'agent-live', session: sessionLive };
     ctx.provide('tools', {
@@ -1104,11 +1110,15 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
       enable: async () => {},
     });
     ctx.provide('workspaceRegistry', {
-      list: () => [{ id: 'ws-live', path: join(tmpDir, 'proj-live'), sessionIds: ['agent-live', 'sess-live'] }],
+      list: () => [
+        { id: 'ws-one', path: join(tmpDir, 'proj-one'), sessionIds: ['agent-one', 'sess-one'] },
+        { id: 'ws-live', path: join(tmpDir, 'proj-live'), sessionIds: ['agent-live', 'sess-live'] },
+      ],
       get: (id) => ({ id }),
       findByPath: () => null,
     });
-    ctx.provide('agents', { list: () => [agentLive], get: (id) => (id === 'agent-live' ? agentLive : undefined) });
+    const allAgents = [agentOne, agentLive];
+    ctx.provide('agents', { list: () => allAgents, get: (id) => allAgents.find((a) => a.id === id) });
 
     const fork = ctx.plugin(plugin, {
       catalogUrl: '',
@@ -1120,29 +1130,22 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
     });
     await fork;
 
-    // Wait for both to become idle-dormant, then wake ONLY batchtwo? Actually batchone is global so turn/start wakes both;
-    // instead let's wait 110ms for batchone (idle-dormant), then take a snapshot BEFORE adding batchthree!
+    // Wait for both to become idle-dormant, then wake ONLY batchtwo so batchone is idleDormant while batchtwo is active.
     assert.equal(activeTools.has('mcp__batchone__ping'), true);
     assert.equal(activeTools.has('mcp__batchtwo__ping'), true);
     await new Promise((resolve) => setTimeout(resolve, 110));
     assert.equal(activeTools.has('mcp__batchone__ping'), false, 'batchone should be idle-dormant');
     assert.equal(activeTools.has('mcp__batchtwo__ping'), false, 'batchtwo should be idle-dormant');
 
-    // Create snapshot while batchone & batchtwo are idle-dormant (no batchthree yet)
-    const snapshotTool = registeredTools.get('mcp_connector_snapshot');
-    assert.ok(snapshotTool, 'mcp_connector_snapshot must be registered');
-    const snapCreate = await snapshotTool.execute({ action: 'create', label: 'before-batchthree' });
-    assert.equal(snapCreate.ok, true);
-    assert.ok(snapCreate.detail?.id);
+    ctx.emit('session/event', sessionLive, { type: 'turn/start', data: { turn: 1 } });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(activeTools.has('mcp__batchtwo__ping'), true, 'batchtwo must be active before batch import');
+    assert.equal(activeTools.has('mcp__batchone__ping'), false, 'batchone must stay idle-dormant');
 
-    // Wake batchtwo via turn/start on ws-live (note: global batchone also wakes), then wait 110ms?
-    // Wait: let's keep batchone idle-dormant by waking ONLY batchtwo? Since batchone is global, let's test snapshot restore removing batchthree first,
-    // AND verify batchone stays idle-dormant when we test import rollback right after idle expiry!
-    // Import batch updating batchone, batchtwo, AND adding new batchthree where connections.put fails on batchthree (so batchone & batchtwo both write back cleanly!)
+    // Import batch updating batchone (idle-dormant), batchtwo (active), AND adding batchthree where one-shot put fails on batchthree.
     const importTool = registeredTools.get('mcp_connector_import_json');
     assert.ok(importTool, 'mcp_connector_import_json must be registered');
 
-    // Wake both briefly? No, keep batchone idle-dormant by failing storage write on batchthree while batchone was idle-dormant!
     failPutServer = 'batchthree';
     const importRes = await importTool.execute({
       json: JSON.stringify({
@@ -1155,8 +1158,10 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
     });
     failPutServer = null;
     assert.equal(importRes.ok, false, 'batch import failing on batchthree storage write must roll back');
+    assert.equal(Boolean(importRes.detail?.recoveryRequired), false, 'batch import storage rollback must succeed cleanly');
 
-    // Verify batchone kept its original config, stayed disabled, AND preserved idleDormant (global agent/created without agent must NOT wake it!)
+    // Verify batchone kept its original config, stayed disabled, AND preserved idleDormant
+    // (agent/created({}) checks includeIdleDormant: false against eligibleAtStartup, which is true for ws-one!).
     const batchOneEntry = [...loaderEntries.values()].find((e) => e.options?.config?.serverName === 'batchone');
     assert.ok(batchOneEntry, 'batchone loader entry must exist after rollback');
     assert.equal(batchOneEntry.options.disabled, true, 'idle-dormant original must remain disabled after rollback');
@@ -1164,10 +1169,17 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
     await ctx.serial('agent/created', {});
     assert.equal(activeTools.has('mcp__batchone__ping'), false, 'rollback must preserve idleDormant so includeIdleDormant:false does not wake batchone');
 
-    // Now test snapshot restore failure rolling back a deleted dormant entry AND restoring an active always TTL:
-    // First import batchthree successfully, wait 110ms so all go idle-dormant, wake batchtwo (and batchone),
-    // wait 110ms -> all idle-dormant; then restore snapshot (which removes batchthree and updates batchone/batchtwo),
-    // failing storage write ONLY on batchtwo so snapshot rollback must RE-CREATE deleted batchthree as disabled AND restore batchone as idleDormant!
+    // Verify originally-active batchtwo rolled back storage + Host config AND resumes its idle TTL directly WITHOUT turn/start!
+    const batchTwoEntry = [...loaderEntries.values()].find((e) => e.options?.config?.serverName === 'batchtwo');
+    assert.deepEqual(batchTwoEntry?.options?.config?.args, ['-e', 'orig2']);
+    assert.deepEqual((await connStorageTable.get('json-batchtwo'))?.args, ['-e', 'orig2'], 'storage record for batchtwo must roll back');
+    assert.equal(activeTools.has('mcp__batchtwo__ping'), true, 'active batchtwo must remain active immediately after rollback');
+    await new Promise((resolve) => setTimeout(resolve, 110));
+    assert.equal(activeTools.has('mcp__batchtwo__ping'), false, 'active original batchtwo must expire via resumed idle TTL without extra wakeup');
+
+    // Now test snapshot restore failure rolling back a deleted dormant entry AND clean storage rollback:
+    const snapshotTool = registeredTools.get('mcp_connector_snapshot');
+    assert.ok(snapshotTool, 'mcp_connector_snapshot must be registered');
     const okImport = await importTool.execute({
       json: JSON.stringify({
         mcpServers: {
@@ -1179,10 +1191,13 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
     await new Promise((resolve) => setTimeout(resolve, 110));
     assert.equal(activeTools.has('mcp__batchthree__ping'), false, 'batchthree should go idle-dormant before snapshot restore test');
 
+    // One-shot failure on batchtwo's restore write: fails snapshot restore, then batchtwo's rollback write succeeds!
     failPutServer = 'batchtwo';
     const snapRestore = await snapshotTool.execute({ action: 'restore', snapshotId: 'snap-remove-three' });
     failPutServer = null;
     assert.equal(snapRestore.ok, false, 'snapshot restore failing on batchtwo put must fail and roll back');
+    assert.equal(Boolean(snapRestore.detail?.recoveryRequired), false, 'snapshot storage rollback must complete without recoveryRequired');
+    assert.deepEqual((await connStorageTable.get('json-batchtwo'))?.args, ['-e', 'orig2'], 'snapshot rollback must restore batchtwo in storage');
 
     const batchThreeEntry = [...loaderEntries.values()].find((e) => e.options?.config?.serverName === 'batchthree');
     assert.ok(batchThreeEntry, 'removed dormant batchthree must be recreated on snapshot rollback');
@@ -1190,17 +1205,10 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
     assert.deepEqual(batchThreeEntry.options.config.args, ['-e', 'orig3']);
     assert.equal(activeTools.has('mcp__batchthree__ping'), false);
 
-    // Also verify batchone & batchtwo remain idleDormant across includeIdleDormant:false
+    // Verify batchone & batchthree remain idleDormant across includeIdleDormant:false
     await ctx.serial('agent/created', {});
     assert.equal(activeTools.has('mcp__batchone__ping'), false);
     assert.equal(activeTools.has('mcp__batchthree__ping'), false);
-
-    // Finally wake via turn/start on ws-live and verify active TTL still fires on batchtwo
-    ctx.emit('session/event', sessionLive, { type: 'turn/start', data: { turn: 1 } });
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    assert.equal(activeTools.has('mcp__batchtwo__ping'), true);
-    await new Promise((resolve) => setTimeout(resolve, 110));
-    assert.equal(activeTools.has('mcp__batchtwo__ping'), false, 'batchtwo must still expire via idle TTL after rollback');
 
     await fork.dispose();
     await ctx.fiber.dispose();
