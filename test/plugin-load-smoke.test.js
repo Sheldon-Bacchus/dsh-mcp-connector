@@ -781,6 +781,7 @@ test('smoke: production session disposal during provisioning and always reconfig
     await ctxNeg.fiber.dispose();
 
     // 5. Bounded timeout actually cuts off a hanging loader.create at budgetMs (requestTimeoutMs: 40)
+    // AND unblocks subsequent workspaces queued in reconcilePendingWorkspaces.
     const ctxBound = new Context();
     const storageBound = makeFakeStorageDomain();
     const domainBound = await storageBound.open({
@@ -814,18 +815,40 @@ test('smoke: production session disposal during provisioning and always reconfig
       createdAt: 1000,
       updatedAt: 1000,
     });
+    await domainBound.tables.get('connections').put('conn-ok', {
+      key: 'conn-ok',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'srvok',
+      serverName: 'srvok',
+      transport: 'stdio',
+      command: 'node',
+      args: ['-e', ''],
+      env: {},
+      cwd: '',
+      headers: {},
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
     await domainBound.tables.get('connection_scopes').put('active', {
       key: 'active',
       version: 1,
       revision: 1,
       updatedAt: 1000,
       history: [],
-      bindings: [{ connectionKey: 'conn-hang', global: false, projects: ['ws-hang'] }],
+      bindings: [
+        { connectionKey: 'conn-hang', global: false, projects: ['ws-hang'] },
+        { connectionKey: 'conn-ok', global: false, projects: ['ws-ok'] },
+      ],
     });
     const hangEntries = new Map();
+    const okTools = new Set();
     const hangAgents = [];
+    let hangCreateEntered = false;
     ctxBound.provide('tools', {
-      definitions: () => [],
+      definitions: () => [...okTools].map((name) => ({ name })),
       register: () => () => {},
       guard: () => () => {},
       restrict: () => () => {},
@@ -838,14 +861,25 @@ test('smoke: production session disposal during provisioning and always reconfig
         if (!found) throw new Error(`missing entry ${id}`);
         return found;
       },
-      create: () => new Promise(() => {}),
+      create: (entry) => {
+        if (entry.config?.serverName === 'srvhang' && !entry.disabled) {
+          hangCreateEntered = true;
+          return new Promise(() => {});
+        }
+        hangEntries.set(entry.id, { id: entry.id, options: { name: entry.name, config: entry.config, disabled: entry.disabled } });
+        if (!entry.disabled) okTools.add(`mcp__${entry.config.serverName}__ping`);
+        return Promise.resolve();
+      },
       update: async () => {},
       remove: async () => {},
       disable: async () => {},
       enable: async () => {},
     });
     ctxBound.provide('workspaceRegistry', {
-      list: () => [{ id: 'ws-hang', path: join(tmpDir, 'proj-hang'), sessionIds: [] }],
+      list: () => [
+        { id: 'ws-hang', path: join(tmpDir, 'proj-hang'), sessionIds: [] },
+        { id: 'ws-ok', path: join(tmpDir, 'proj-ok'), sessionIds: [] },
+      ],
       get: (id) => ({ id }),
       findByPath: () => null,
     });
@@ -864,11 +898,18 @@ test('smoke: production session disposal during provisioning and always reconfig
     });
     await forkBound;
     const hangAgent = { id: 'agent-hang', session: { id: 'sess-hang', header: { cwd: join(tmpDir, 'proj-hang') } } };
-    hangAgents.push(hangAgent);
+    const okAgent = { id: 'agent-ok', session: { id: 'sess-ok', header: { cwd: join(tmpDir, 'proj-ok') } } };
+    hangAgents.push(hangAgent, okAgent);
     const t0 = Date.now();
-    await ctxBound.serial('agent/created', { agent: hangAgent, source: 'new' });
+    const hangSerial = ctxBound.serial('agent/created', { agent: hangAgent, source: 'new' });
+    // Queue ws-ok right behind ws-hang while ws-hang is stuck in loader.create
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(hangCreateEntered, true, 'srvhang loader.create must have been entered');
+    const okSerial = ctxBound.serial('agent/created', { agent: okAgent, source: 'new' });
+    await Promise.all([hangSerial, okSerial]);
     const elapsedMs = Date.now() - t0;
-    assert.ok(elapsedMs < 500, `agent/created bounded wait must not hang (elapsed=${elapsedMs}ms)`);
+    assert.ok(elapsedMs < 350, `queued ws-ok must not hang behind ws-hang (elapsed=${elapsedMs}ms)`);
+    assert.equal(okTools.has('mcp__srvok__ping'), true, 'subsequent workspace ws-ok must dequeue and provision after ws-hang pass budget');
     await forkBound.dispose();
     await ctxBound.fiber.dispose();
   } finally {
@@ -878,7 +919,7 @@ test('smoke: production session disposal during provisioning and always reconfig
   }
 });
 
-test('smoke: batch persist failure rollback restores dormant original config and active always TTL', async (t) => {
+test('smoke: batch persist failure rollback preserves idleDormant, snapshot deleted entry, and active always TTL', async (t) => {
   if (!asarStatus.ok || !existsSync(join(DEFAULT_ASAR_DEPS_ROOT, 'node_modules', '@deepseek-ai', 'cordis', 'package.json'))) {
     t.skip(`app.asar dependencies unavailable: ${asarStatus.reason || 'missing extracted packages'}`);
     return;
@@ -896,15 +937,15 @@ test('smoke: batch persist failure rollback restores dormant original config and
   const ctx = new Context();
   try {
     const baseStorage = makeFakeStorageDomain();
-    let failSecondPut = false;
+    let failPutServer = null;
     const storage = {
       async open(schema) {
         const opened = await baseStorage.open(schema);
         const connTable = opened.tables.get('connections');
         const origPut = connTable.put.bind(connTable);
         connTable.put = async (key, value) => {
-          if (failSecondPut && value?.serverName === 'batchtwo') {
-            throw new Error('simulated storage write failure on batchtwo');
+          if (failPutServer && value?.serverName === failPutServer) {
+            throw new Error(`simulated storage write failure on ${failPutServer}`);
           }
           return origPut(key, value);
         };
@@ -926,7 +967,7 @@ test('smoke: batch persist failure rollback restores dormant original config and
         tool_injection_overrides: {},
       },
     });
-    // batchone: originally dormant (project-scoped to ws-dormant with 0 agents)
+    // batchone: global always -> expires via idleReleaseTtlMs so it becomes idleDormant before batch import
     await seededDomain.tables.get('connections').put('json-batchone', {
       key: 'json-batchone',
       connectorId: '__json__',
@@ -944,7 +985,7 @@ test('smoke: batch persist failure rollback restores dormant original config and
       createdAt: 1000,
       updatedAt: 1000,
     });
-    // batchtwo: originally active global always with short TTL
+    // batchtwo: project-scoped to ws-live -> woken by turn/start right before batch import so it stays active
     await seededDomain.tables.get('connections').put('json-batchtwo', {
       key: 'json-batchtwo',
       connectorId: '__json__',
@@ -962,6 +1003,51 @@ test('smoke: batch persist failure rollback restores dormant original config and
       createdAt: 1000,
       updatedAt: 1000,
     });
+    // Seed a snapshot that removes json-batchthree (present as absentKeys) and restores batchone/batchtwo
+    await seededDomain.tables.get('snapshots').put('snap-remove-three', {
+      key: 'snap-remove-three',
+      createdAt: 2000,
+      updatedAt: 2000,
+      reason: 'manual:test-remove-three',
+      targetKeys: ['json-batchone', 'json-batchtwo', 'json-batchthree'],
+      absentKeys: ['json-batchthree'],
+      records: [
+        {
+          key: 'json-batchone',
+          connectorId: '__json__',
+          kind: 'json',
+          name: 'batchone',
+          serverName: 'batchone',
+          transport: 'stdio',
+          command: 'node',
+          args: ['-e', 'orig'],
+          env: {},
+          cwd: '',
+          headers: {},
+          enabled: true,
+          injectionMode: 'always',
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+        {
+          key: 'json-batchtwo',
+          connectorId: '__json__',
+          kind: 'json',
+          name: 'batchtwo',
+          serverName: 'batchtwo',
+          transport: 'stdio',
+          command: 'node',
+          args: ['-e', 'orig2'],
+          env: {},
+          cwd: '',
+          headers: {},
+          enabled: true,
+          injectionMode: 'always',
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      ],
+    });
     await seededDomain.tables.get('connection_scopes').put('active', {
       key: 'active',
       version: 1,
@@ -969,14 +1055,16 @@ test('smoke: batch persist failure rollback restores dormant original config and
       updatedAt: 1000,
       history: [],
       bindings: [
-        { connectionKey: 'json-batchone', global: false, projects: ['ws-dormant'] },
-        { connectionKey: 'json-batchtwo', global: true, projects: [] },
+        { connectionKey: 'json-batchone', global: true, projects: [] },
+        { connectionKey: 'json-batchtwo', global: false, projects: ['ws-live'] },
       ],
     });
 
     const activeTools = new Set();
     const loaderEntries = new Map();
     const registeredTools = new Map();
+    const sessionLive = { id: 'sess-live', header: { cwd: join(tmpDir, 'proj-live') } };
+    const agentLive = { id: 'agent-live', session: sessionLive };
     ctx.provide('tools', {
       definitions: () => [...activeTools].map((name) => ({ name })),
       register: (def) => {
@@ -1007,16 +1095,20 @@ test('smoke: batch persist failure rollback restores dormant original config and
         if (disabled) activeTools.delete(toolName);
         else activeTools.add(toolName);
       },
-      remove: async () => {},
+      remove: async (id) => {
+        const cur = loaderEntries.get(id);
+        if (cur?.options?.config?.serverName) activeTools.delete(`mcp__${cur.options.config.serverName}__ping`);
+        loaderEntries.delete(id);
+      },
       disable: async () => {},
       enable: async () => {},
     });
     ctx.provide('workspaceRegistry', {
-      list: () => [{ id: 'ws-dormant', path: join(tmpDir, 'proj-dormant'), sessionIds: [] }],
+      list: () => [{ id: 'ws-live', path: join(tmpDir, 'proj-live'), sessionIds: ['agent-live', 'sess-live'] }],
       get: (id) => ({ id }),
       findByPath: () => null,
     });
-    ctx.provide('agents', { list: () => [], get: () => undefined });
+    ctx.provide('agents', { list: () => [agentLive], get: (id) => (id === 'agent-live' ? agentLive : undefined) });
 
     const fork = ctx.plugin(plugin, {
       catalogUrl: '',
@@ -1028,37 +1120,87 @@ test('smoke: batch persist failure rollback restores dormant original config and
     });
     await fork;
 
-    assert.equal(activeTools.has('mcp__batchone__ping'), false, 'batchone should start dormant');
-    assert.equal(activeTools.has('mcp__batchtwo__ping'), true, 'batchtwo should start active');
+    // Wait for both to become idle-dormant, then wake ONLY batchtwo? Actually batchone is global so turn/start wakes both;
+    // instead let's wait 110ms for batchone (idle-dormant), then take a snapshot BEFORE adding batchthree!
+    assert.equal(activeTools.has('mcp__batchone__ping'), true);
+    assert.equal(activeTools.has('mcp__batchtwo__ping'), true);
+    await new Promise((resolve) => setTimeout(resolve, 110));
+    assert.equal(activeTools.has('mcp__batchone__ping'), false, 'batchone should be idle-dormant');
+    assert.equal(activeTools.has('mcp__batchtwo__ping'), false, 'batchtwo should be idle-dormant');
 
-    // Import batch updating BOTH batchone and batchtwo, failing storage write on batchtwo
+    // Create snapshot while batchone & batchtwo are idle-dormant (no batchthree yet)
+    const snapshotTool = registeredTools.get('mcp_connector_snapshot');
+    assert.ok(snapshotTool, 'mcp_connector_snapshot must be registered');
+    const snapCreate = await snapshotTool.execute({ action: 'create', label: 'before-batchthree' });
+    assert.equal(snapCreate.ok, true);
+    assert.ok(snapCreate.detail?.id);
+
+    // Wake batchtwo via turn/start on ws-live (note: global batchone also wakes), then wait 110ms?
+    // Wait: let's keep batchone idle-dormant by waking ONLY batchtwo? Since batchone is global, let's test snapshot restore removing batchthree first,
+    // AND verify batchone stays idle-dormant when we test import rollback right after idle expiry!
+    // Import batch updating batchone, batchtwo, AND adding new batchthree where connections.put fails on batchthree (so batchone & batchtwo both write back cleanly!)
     const importTool = registeredTools.get('mcp_connector_import_json');
     assert.ok(importTool, 'mcp_connector_import_json must be registered');
-    failSecondPut = true;
+
+    // Wake both briefly? No, keep batchone idle-dormant by failing storage write on batchthree while batchone was idle-dormant!
+    failPutServer = 'batchthree';
     const importRes = await importTool.execute({
       json: JSON.stringify({
         mcpServers: {
           batchone: { command: 'node', args: ['-e', 'new1'] },
           batchtwo: { command: 'node', args: ['-e', 'new2'] },
+          batchthree: { command: 'node', args: ['-e', 'new3'] },
         },
       }),
     });
-    failSecondPut = false;
-    assert.equal(importRes.ok, false, 'batch import failing on second record put must fail and roll back');
+    failPutServer = null;
+    assert.equal(importRes.ok, false, 'batch import failing on batchthree storage write must roll back');
 
-    // Verify batchone kept its original config AND stayed dormant (disabled: true)
+    // Verify batchone kept its original config, stayed disabled, AND preserved idleDormant (global agent/created without agent must NOT wake it!)
     const batchOneEntry = [...loaderEntries.values()].find((e) => e.options?.config?.serverName === 'batchone');
     assert.ok(batchOneEntry, 'batchone loader entry must exist after rollback');
-    assert.equal(batchOneEntry.options.disabled, true, 'dormant original must remain disabled after rollback');
-    assert.deepEqual(batchOneEntry.options.config.args, ['-e', 'orig'], 'dormant original config must be restored');
-    assert.equal(activeTools.has('mcp__batchone__ping'), false);
+    assert.equal(batchOneEntry.options.disabled, true, 'idle-dormant original must remain disabled after rollback');
+    assert.deepEqual(batchOneEntry.options.config.args, ['-e', 'orig'], 'idle-dormant original config must be restored');
+    await ctx.serial('agent/created', {});
+    assert.equal(activeTools.has('mcp__batchone__ping'), false, 'rollback must preserve idleDormant so includeIdleDormant:false does not wake batchone');
 
-    // Verify batchtwo restored original config and its idle TTL still fires cleanly
-    const batchTwoEntry = [...loaderEntries.values()].find((e) => e.options?.config?.serverName === 'batchtwo');
-    assert.deepEqual(batchTwoEntry?.options?.config?.args, ['-e', 'orig2']);
+    // Now test snapshot restore failure rolling back a deleted dormant entry AND restoring an active always TTL:
+    // First import batchthree successfully, wait 110ms so all go idle-dormant, wake batchtwo (and batchone),
+    // wait 110ms -> all idle-dormant; then restore snapshot (which removes batchthree and updates batchone/batchtwo),
+    // failing storage write ONLY on batchtwo so snapshot rollback must RE-CREATE deleted batchthree as disabled AND restore batchone as idleDormant!
+    const okImport = await importTool.execute({
+      json: JSON.stringify({
+        mcpServers: {
+          batchthree: { command: 'node', args: ['-e', 'orig3'] },
+        },
+      }),
+    });
+    assert.equal(okImport.ok, true);
+    await new Promise((resolve) => setTimeout(resolve, 110));
+    assert.equal(activeTools.has('mcp__batchthree__ping'), false, 'batchthree should go idle-dormant before snapshot restore test');
+
+    failPutServer = 'batchtwo';
+    const snapRestore = await snapshotTool.execute({ action: 'restore', snapshotId: 'snap-remove-three' });
+    failPutServer = null;
+    assert.equal(snapRestore.ok, false, 'snapshot restore failing on batchtwo put must fail and roll back');
+
+    const batchThreeEntry = [...loaderEntries.values()].find((e) => e.options?.config?.serverName === 'batchthree');
+    assert.ok(batchThreeEntry, 'removed dormant batchthree must be recreated on snapshot rollback');
+    assert.equal(batchThreeEntry.options.disabled, true, 'recreated dormant batchthree must stay disabled');
+    assert.deepEqual(batchThreeEntry.options.config.args, ['-e', 'orig3']);
+    assert.equal(activeTools.has('mcp__batchthree__ping'), false);
+
+    // Also verify batchone & batchtwo remain idleDormant across includeIdleDormant:false
+    await ctx.serial('agent/created', {});
+    assert.equal(activeTools.has('mcp__batchone__ping'), false);
+    assert.equal(activeTools.has('mcp__batchthree__ping'), false);
+
+    // Finally wake via turn/start on ws-live and verify active TTL still fires on batchtwo
+    ctx.emit('session/event', sessionLive, { type: 'turn/start', data: { turn: 1 } });
+    await new Promise((resolve) => setTimeout(resolve, 25));
     assert.equal(activeTools.has('mcp__batchtwo__ping'), true);
     await new Promise((resolve) => setTimeout(resolve, 110));
-    assert.equal(activeTools.has('mcp__batchtwo__ping'), false, 'active original batchtwo must resume idle TTL after rollback');
+    assert.equal(activeTools.has('mcp__batchtwo__ping'), false, 'batchtwo must still expire via idle TTL after rollback');
 
     await fork.dispose();
     await ctx.fiber.dispose();

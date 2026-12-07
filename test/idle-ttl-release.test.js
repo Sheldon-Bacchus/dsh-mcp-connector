@@ -1033,3 +1033,68 @@ test('concurrency: 释放已在途 + ensureProvisioned 等待 + beginExternalPro
     h2.dispose();
   }
 });
+
+test('concurrency: ensureProvisioned 等待 releaseQueues 后命中 skipped 分支时也必须清理 inflight', async () => {
+  const records = [sessionRecord()];
+  let finishDisable;
+  const h = createHarness({
+    records,
+    disableImpl: () => new Promise((resolve) => {
+      finishDisable = resolve;
+    }),
+  });
+  try {
+    await h.controller.ensureProvisioned(records[0]);
+    const relP = h.controller.releaseIfIdle(records[0], { immediate: true, reason: 'disposed' });
+    await wait(10);
+
+    const wakeP = h.controller.ensureProvisioned(records[0]);
+    await wait(10);
+    assert.equal(h.controller.isProvisioning(records[0]), true);
+
+    // 在 disable 完成前连接已被停用
+    records[0] = { ...records[0], enabled: false };
+    finishDisable();
+    const [relRes, wakeRes] = await Promise.all([relP, wakeP]);
+    assert.equal(relRes.released, true);
+    assert.equal(wakeRes.skipped, true);
+    assert.equal(h.controller.isProvisioning(records[0]), false, 'skipped 分支退出后不得残留 inflight');
+  } finally {
+    h.dispose();
+  }
+});
+
+test('timeout: ensureProvisioned 挂起在 provision() 时按 timeoutMs 截断并释放 inflight，迟到完成时补做停用', async () => {
+  const rec = alwaysRecord();
+  let resolveHungProvision;
+  const h = createHarness({
+    records: [rec],
+    provisionImpl: () => new Promise((resolve) => {
+      resolveHungProvision = resolve;
+    }),
+  });
+  try {
+    const t0 = Date.now();
+    await assert.rejects(
+      () => h.controller.ensureProvisioned(rec, { timeoutMs: 35 }),
+      /Timed out after 35ms provisioning/,
+    );
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 300, `hung provision must fail near 35ms (elapsed=${elapsed}ms)`);
+    assert.equal(h.controller.isProvisioning(rec), false, '超时后必须释放 inflight 以便后续重配进入');
+
+    // 外部重配不再被永久卡死
+    await Promise.race([
+      h.controller.beginExternalProvision(rec),
+      wait(200).then(() => { throw new Error('beginExternalProvision blocked by timed-out inflight'); }),
+    ]);
+    h.controller.endExternalProvision(rec, { flushRelease: false });
+
+    // 被放弃的 provision 迟到完成时，若连接仍休眠应补做 disable
+    resolveHungProvision();
+    await wait(20);
+    assert.deepEqual(h.disabledCalls, ['k-always']);
+  } finally {
+    h.dispose();
+  }
+});
