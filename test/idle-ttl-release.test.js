@@ -815,3 +815,128 @@ test('in-flight + epoch: always->session 切模式撞上 ensureProvisioned 在�
     h.dispose();
   }
 });
+
+test('concurrency: ensureProvisioned 与 beginExternalProvision / onModeChanged(always) 双向串行化，绝不并发写 Host', async () => {
+  // 1. ensureProvisioned 先行在途，beginExternalProvision 必须等旧供给彻底收尾再继续
+  const records = [alwaysRecord({ args: ['-e', 'old'] })];
+  const order = [];
+  let releaseOld;
+  const h = createHarness({
+    records,
+    provisionImpl: (record, toolNames) => new Promise((resolve) => {
+      const tag = record.args?.[1] ?? 'unknown';
+      order.push(`provision:start:${tag}`);
+      if (tag === 'old') {
+        releaseOld = () => {
+          toolNames.add(`mcp__${record.serverName}__ping`);
+          order.push(`provision:end:${tag}`);
+          resolve();
+        };
+      } else {
+        order.push(`provision:end:${tag}`);
+        resolve();
+      }
+    }),
+  });
+  try {
+    const oldPromise = h.controller.ensureProvisioned(records[0]);
+    await wait(10);
+    assert.deepEqual(order, ['provision:start:old']);
+
+    let externalReady = false;
+    records[0] = alwaysRecord({ args: ['-e', 'new'] });
+    const extPromise = h.controller.beginExternalProvision(records[0]).then(() => {
+      externalReady = true;
+      order.push('external:ready');
+    });
+    await wait(15);
+    assert.equal(externalReady, false, 'ensureProvisioned 未结束前 beginExternalProvision 不得放行');
+
+    // 2. beginExternalProvision 已占位期间，新来的 ensureProvisioned(旧记录) 必须等待外部屏障并重读新记录
+    let lateWakeRes = null;
+    const lateWakePromise = h.controller.ensureProvisioned(alwaysRecord({ args: ['-e', 'old'] })).then((res) => {
+      lateWakeRes = res;
+      order.push('late-wake:done');
+    });
+
+    releaseOld();
+    await oldPromise;
+    await extPromise;
+    assert.equal(externalReady, true);
+    assert.equal(lateWakeRes, null, '外部占位结束前 late ensureProvisioned 不得提前完成');
+
+    h.controller.markActive(records[0], { preservePendingProvision: true });
+    h.controller.endExternalProvision(records[0], { flushRelease: true });
+    await lateWakePromise;
+    assert.equal(lateWakeRes?.provisioned, false, '外部已完成供给后，late wake 应走已有工具快路而非拿旧记录重复 provision');
+    assert.deepEqual(
+      order.filter((item) => item.startsWith('provision:')),
+      ['provision:start:old', 'provision:end:old'],
+    );
+  } finally {
+    h.dispose();
+  }
+
+  // 3. session->always 模式切换撞上 ensureProvisioned 在途时，必须等旧供给完成再写新模式
+  const modeRecs = [sessionRecord()];
+  const modeOrder = [];
+  let releaseSessProv;
+  const h2 = createHarness({
+    records: modeRecs,
+    provisionImpl: (record, toolNames) => new Promise((resolve) => {
+      const mode = record.injectionMode;
+      modeOrder.push(`prov:start:${mode}`);
+      if (mode === 'session') {
+        releaseSessProv = () => {
+          toolNames.add(`mcp__${record.serverName}__ping`);
+          modeOrder.push(`prov:end:${mode}`);
+          resolve();
+        };
+      } else {
+        modeOrder.push(`prov:end:${mode}`);
+        resolve();
+      }
+    }),
+  });
+  try {
+    const sessProv = h2.controller.ensureProvisioned(modeRecs[0]);
+    await wait(10);
+    modeRecs[0] = { ...modeRecs[0], injectionMode: 'always' };
+    const modeChangePromise = h2.controller.onModeChanged(modeRecs[0]);
+    await wait(15);
+    assert.deepEqual(modeOrder, ['prov:start:session'], '切往 always 不得与在途 session 供给并发');
+
+    releaseSessProv();
+    await sessProv;
+    await modeChangePromise;
+    assert.deepEqual(modeOrder, [
+      'prov:start:session',
+      'prov:end:session',
+      'prov:start:always',
+      'prov:end:always',
+    ]);
+  } finally {
+    h2.dispose();
+  }
+});
+
+test('batch-ttl: touchActivity 在 externalProvisions 期间不提前计时，endExternalProvision 后才开始完整 TTL', async () => {
+  const rec = alwaysRecord();
+  const h = createHarness({ records: [rec], idleTtlMs: 35 });
+  try {
+    await h.controller.beginExternalProvision(rec);
+    h.controller.markActive(rec, { preservePendingProvision: true });
+    // 模拟批量持久化后续条目耗时超过一条 TTL（60ms > 35ms）
+    await wait(60);
+    assert.deepEqual(h.disabledCalls, [], '外部占位期间 TTL 不应计时或跳过');
+
+    h.controller.endExternalProvision(rec, { flushRelease: true });
+    await wait(15);
+    assert.deepEqual(h.disabledCalls, [], 'endExternalProvision 后应有完整 35ms TTL 窗口');
+
+    await wait(45);
+    assert.deepEqual(h.disabledCalls, ['k-always'], '完整 TTL 到期后必须释放');
+  } finally {
+    h.dispose();
+  }
+});

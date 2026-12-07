@@ -274,6 +274,9 @@ test('smoke: turn/start only wakes idle-dormant always connections bound to the 
         const cur = loaderEntries.get(id);
         const disabled = patch.disabled ?? cur.options.disabled;
         const cfg = patch.config ?? cur.options.config;
+        if (cfg.serverName === 'srvA' && disabled === false) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
         loaderEntries.set(id, { id, options: { ...cur.options, config: cfg, disabled } });
         loaderEvents.push({ op: 'update', id, disabled });
         const toolName = `mcp__${cfg.serverName}__ping`;
@@ -354,6 +357,16 @@ test('smoke: turn/start only wakes idle-dormant always connections bound to the 
     assert.equal(activeTools.has('mcp__srvB__ping'), true, `srvB in active turn workspace should wake; loaderEvents=${JSON.stringify(loaderEvents)}`);
     assert.equal(activeTools.has('mcp__srvA__ping'), false, 'srvA in idle background tab must stay dormant');
 
+    // 3. Emit turn/start on sessionA (waking srvA with 25ms loader.update), then immediately run serial agent/created on ws-b:
+    // agent/created must wait for its queued ws-b pass rather than returning early while sessionA's reconcile runs.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(activeTools.has('mcp__srvB__ping'), false);
+    ctx.emit('session/event', sessionA, { type: 'turn/start', data: { turn: 2 } });
+    const agentB3 = { id: 'agent-b3', session: { id: 'sess-b3', header: { cwd: join(tmpDir, 'proj-b') } } };
+    agents.push(agentB3);
+    await ctx.serial('agent/created', { agent: agentB3, source: 'new' });
+    assert.equal(activeTools.has('mcp__srvB__ping'), true, 'agent/created queued behind running reconcile must still await its own workspace pass');
+
     await fork.dispose();
     await ctx.fiber.dispose();
   } finally {
@@ -399,8 +412,8 @@ test('smoke: production session disposal during provisioning and always reconfig
       key: 'conn-sess',
       connectorId: '__json__',
       kind: 'json',
-      name: 'srvSess',
-      serverName: 'srvSess',
+      name: 'srvsess',
+      serverName: 'srvsess',
       transport: 'stdio',
       command: 'node',
       args: ['-e', ''],
@@ -443,8 +456,8 @@ test('smoke: production session disposal during provisioning and always reconfig
     await seededDomain.tables.get('tool_catalog').put('conn-sess', {
       connectionKey: 'conn-sess',
       connectorId: '__json__',
-      serverName: 'srvSess',
-      tools: [{ name: 'ping', publicName: 'mcp__srvSess__ping', description: 'ping' }],
+      serverName: 'srvsess',
+      tools: [{ name: 'ping', publicName: 'mcp__srvsess__ping', description: 'ping' }],
       updatedAt: 1000,
     });
 
@@ -459,6 +472,7 @@ test('smoke: production session disposal during provisioning and always reconfig
 
     let pauseSessEnable = false;
     let releaseSessEnable = null;
+    let failSessReconf = false;
     let alwaysUpdateDelayMs = 0;
 
     ctx.provide('tools', {
@@ -485,7 +499,7 @@ test('smoke: production session disposal during provisioning and always reconfig
         return found;
       },
       create: async (entry) => {
-        if (entry.config?.serverName === 'srvSess' && entry.disabled === false && pauseSessEnable) {
+        if (entry.config?.serverName === 'srvsess' && entry.disabled === false && pauseSessEnable) {
           await new Promise((resolve) => { releaseSessEnable = resolve; });
         }
         loaderEntries.set(entry.id, { id: entry.id, options: { name: entry.name, config: entry.config, disabled: entry.disabled } });
@@ -496,8 +510,11 @@ test('smoke: production session disposal during provisioning and always reconfig
         const cur = loaderEntries.get(id);
         const disabled = patch.disabled ?? cur.options.disabled;
         const cfg = patch.config ?? cur.options.config;
-        if (cfg.serverName === 'srvSess' && disabled === false && pauseSessEnable) {
+        if (cfg.serverName === 'srvsess' && disabled === false && pauseSessEnable) {
           await new Promise((resolve) => { releaseSessEnable = resolve; });
+          if (failSessReconf) {
+            throw new Error('simulated reconfigure failure');
+          }
         }
         if (cfg.serverName === 'srvalways' && disabled === false && alwaysUpdateDelayMs > 0) {
           await new Promise((resolve) => setTimeout(resolve, alwaysUpdateDelayMs));
@@ -560,32 +577,173 @@ test('smoke: production session disposal during provisioning and always reconfig
     assert.equal(activeTools.has('mcp__srvalways__ping'), false, 'fresh TTL after reconfigure should make srvalways idle-dormant');
 
     // 2. Production session disposal scan while dormant+provisioning:
-    // /mcp srvSess starts provisioning (dormant flag still set until tools arrive), agent1 disposes mid-flight.
+    // /mcp srvsess starts provisioning (dormant flag still set until tools arrive), agent1 disposes mid-flight.
     const mcpCmd = registeredCommands.get('mcp');
     assert.ok(mcpCmd, '/mcp command must be registered');
     loaderEvents.length = 0;
     pauseSessEnable = true;
-    const mcpPromise = mcpCmd.handler({ rawInput: 'srvSess', agent: agent1 });
+    const mcpPromise = mcpCmd.handler({ rawInput: 'srvsess', agent: agent1 });
     await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(typeof releaseSessEnable, 'function', 'srvSess loader.update should be in flight');
+    assert.equal(typeof releaseSessEnable, 'function', 'srvsess loader.update should be in flight');
 
-    // Last agent exits while srvSess is still provisioning (and still marked dormant).
+    // Last agent exits while srvsess is still provisioning (and still marked dormant).
     agents.length = 0;
     ctx.emit('agent/disposed', { agent: agent1 });
     await new Promise((resolve) => setTimeout(resolve, 15));
 
-    // Finish provisioning: post-provision release must immediately disable srvSess.
+    // Finish provisioning: post-provision release must immediately disable srvsess.
     pauseSessEnable = false;
     releaseSessEnable();
     await mcpPromise;
     await new Promise((resolve) => setTimeout(resolve, 40));
 
-    assert.equal(activeTools.has('mcp__srvSess__ping'), false, 'session connection whose last agent disposed mid-provision must be released');
-    const sessDisables = loaderEvents.filter((e) => e.server === 'srvSess' && e.disabled === true);
-    assert.ok(sessDisables.length >= 1, `expected post-provision disable for srvSess; loaderEvents=${JSON.stringify(loaderEvents)}`);
+    assert.equal(activeTools.has('mcp__srvsess__ping'), false, 'session connection whose last agent disposed mid-provision must be released');
+    const sessDisables = loaderEvents.filter((e) => e.server === 'srvsess' && e.disabled === true);
+    assert.ok(sessDisables.length >= 1, `expected post-provision disable for srvsess; loaderEvents=${JSON.stringify(loaderEvents)}`);
+
+    // 3. Failed reconfigure rollback when last session exited mid-provision:
+    const session2 = { id: 'sess-2', header: { cwd: join(tmpDir, 'proj-1') } };
+    const agent2 = { id: 'agent-2', session: session2 };
+    agents.push(agent2);
+    releaseSessEnable = null;
+    await mcpCmd.handler({ rawInput: 'srvsess', agent: agent2 });
+    assert.equal(activeTools.has('mcp__srvsess__ping'), true);
+
+    loaderEvents.length = 0;
+    pauseSessEnable = true;
+    failSessReconf = true;
+    const reconfSessPromise = reconfigureTool.execute({
+      key: 'conn-sess',
+      json: JSON.stringify({
+        mcpServers: {
+          srvsess: {
+            command: 'node',
+            args: ['-e', 'console.log(2)'],
+          },
+        },
+      }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(typeof releaseSessEnable, 'function', 'srvsess reconfigure loader.update should be in flight');
+
+    agents.length = 0;
+    ctx.emit('agent/disposed', { agent: agent2 });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    pauseSessEnable = false;
+    releaseSessEnable();
+    const reconfSessRes = await reconfSessPromise;
+    failSessReconf = false;
+    assert.equal(reconfSessRes.ok, false, 'failed reconfigure should return ok:false');
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(activeTools.has('mcp__srvsess__ping'), false, 'failed reconfigure rollback must release session when last agent disposed mid-flight');
 
     await fork.dispose();
     await ctx.fiber.dispose();
+
+    // 4. Negative requestTimeoutMs on agent/created uses bounded wait (does not skip timeout or hang)
+    const ctxNeg = new Context();
+    const storageNeg = makeFakeStorageDomain();
+    const domainNeg = await storageNeg.open({
+      tables: {
+        connections: {},
+        grants: {},
+        catalog: {},
+        snapshots: {},
+        governance: {},
+        connection_scopes: {},
+        tool_catalog: {},
+        connection_statistics: {},
+        domain_groups: {},
+        tool_injection_overrides: {},
+      },
+    });
+    await domainNeg.tables.get('connections').put('conn-neg', {
+      key: 'conn-neg',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'srvneg',
+      serverName: 'srvneg',
+      transport: 'stdio',
+      command: 'node',
+      args: ['-e', ''],
+      env: {},
+      cwd: '',
+      headers: {},
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    await domainNeg.tables.get('connection_scopes').put('active', {
+      key: 'active',
+      version: 1,
+      revision: 1,
+      updatedAt: 1000,
+      history: [],
+      bindings: [{ connectionKey: 'conn-neg', global: false, projects: ['ws-neg'] }],
+    });
+    const negTools = new Set();
+    const negEntries = new Map();
+    const negAgents = [];
+    ctxNeg.provide('tools', {
+      definitions: () => [...negTools].map((name) => ({ name })),
+      register: () => () => {},
+      guard: () => () => {},
+      restrict: () => () => {},
+    });
+    ctxNeg.provide('storageDomain', storageNeg);
+    ctxNeg.provide('loader', {
+      entries: () => [...negEntries.values()],
+      resolve: (id) => {
+        const found = negEntries.get(id);
+        if (!found) throw new Error(`missing entry ${id}`);
+        return found;
+      },
+      create: async (entry) => {
+        if (!entry.disabled) await new Promise((resolve) => setTimeout(resolve, 20));
+        negEntries.set(entry.id, { id: entry.id, options: { name: entry.name, config: entry.config, disabled: entry.disabled } });
+        if (!entry.disabled) negTools.add(`mcp__${entry.config.serverName}__ping`);
+      },
+      update: async (id, patch) => {
+        const cur = negEntries.get(id);
+        const disabled = patch.disabled ?? cur.options.disabled;
+        const cfg = patch.config ?? cur.options.config;
+        if (disabled === false) await new Promise((resolve) => setTimeout(resolve, 20));
+        negEntries.set(id, { id, options: { ...cur.options, config: cfg, disabled } });
+        if (disabled) negTools.delete(`mcp__${cfg.serverName}__ping`);
+        else negTools.add(`mcp__${cfg.serverName}__ping`);
+      },
+      remove: async () => {},
+      disable: async () => {},
+      enable: async () => {},
+    });
+    ctxNeg.provide('workspaceRegistry', {
+      list: () => [{ id: 'ws-neg', path: join(tmpDir, 'proj-neg'), sessionIds: [] }],
+      get: (id) => ({ id }),
+      findByPath: () => null,
+    });
+    ctxNeg.provide('agents', {
+      list: () => negAgents,
+      get: (id) => negAgents.find((a) => a.id === id),
+    });
+    const forkNeg = ctxNeg.plugin(plugin, {
+      catalogUrl: '',
+      persistSecrets: false,
+      openBrowser: false,
+      requestTimeoutMs: -500,
+      idleReleaseTtlMs: 80,
+      __sessionToolGrantsDisabled: true,
+      __metricsDisabled: true,
+    });
+    await forkNeg;
+    assert.equal(negTools.has('mcp__srvneg__ping'), false);
+    const negAgent = { id: 'agent-neg', session: { id: 'sess-neg', header: { cwd: join(tmpDir, 'proj-neg') } } };
+    negAgents.push(negAgent);
+    await ctxNeg.serial('agent/created', { agent: negAgent, source: 'new' });
+    assert.equal(negTools.has('mcp__srvneg__ping'), true, 'negative requestTimeoutMs must still use bounded wait on agent/created');
+    await forkNeg.dispose();
+    await ctxNeg.fiber.dispose();
   } finally {
     if (prevDshHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = prevDshHome;
