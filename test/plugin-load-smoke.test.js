@@ -1709,6 +1709,23 @@ test('smoke: OAuth refresh isolates hung sibling disable, reschedules next refre
       createdAt: 1000,
       updatedAt: 1000,
     });
+    await seededDomain.tables.get('connections').put('conn-ws-a', {
+      key: 'conn-ws-a',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'srva',
+      serverName: 'srva',
+      transport: 'stdio',
+      command: 'node',
+      args: ['-e', ''],
+      env: {},
+      cwd: '',
+      headers: {},
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
     await seededDomain.tables.get('connections').put('conn-ws-b', {
       key: 'conn-ws-b',
       connectorId: '__json__',
@@ -1737,6 +1754,7 @@ test('smoke: OAuth refresh isolates hung sibling disable, reschedules next refre
         { connectionKey: 'conn-oauth-ok', global: false, projects: ['ws-ok'] },
         { connectionKey: 'conn-sess-hung', global: false, projects: ['ws-a'] },
         { connectionKey: 'conn-sess-ok', global: false, projects: ['ws-a'] },
+        { connectionKey: 'conn-ws-a', global: false, projects: ['ws-a'] },
         { connectionKey: 'conn-ws-b', global: false, projects: ['ws-b'] },
       ],
     });
@@ -1754,6 +1772,7 @@ test('smoke: OAuth refresh isolates hung sibling disable, reschedules next refre
     const agentOk = { id: 'agent-ok', session: sessionOk };
     const agents = [agentA, agentOld, agentOk];
     let hangOauthHungDisable = false;
+    let hangOauthHungEnable = false;
     let hangSessHungDisable = false;
     let pauseSrvBDisable = false;
     let releaseSrvBDisable = null;
@@ -1815,6 +1834,9 @@ test('smoke: OAuth refresh isolates hung sibling disable, reschedules next refre
         const disabled = patch.disabled ?? cur.options.disabled;
         const cfg = patch.config ?? cur.options.config;
         if (disabled && cfg.serverName === 'oauthhung' && hangOauthHungDisable) {
+          await new Promise(() => {});
+        }
+        if (!disabled && cfg.serverName === 'oauthhung' && hangOauthHungEnable) {
           await new Promise(() => {});
         }
         if (disabled && cfg.serverName === 'sesshung' && hangSessHungDisable) {
@@ -1894,13 +1916,18 @@ test('smoke: OAuth refresh isolates hung sibling disable, reschedules next refre
     assert.ok(oauthOkUpdates.some((e) => e.auth === 'Bearer tok-v2'), 'sibling oauthok must receive tok-v2 immediately');
 
     // P2-1: Drop agentOld so both sesshung and sessok lose all refs when sessionA switches from ws-a to ws-b;
-    // sesshung hangs forever in disable, yet sessok must still release and srvb must wake after releaseBudgetMs (60ms).
+    // sesshung hangs forever in disable, yet sessok AND old-workspace governed srva must still release,
+    // and srvb must wake after releaseBudgetMs (60ms).
+    ctx.emit('session/event', sessionA, { type: 'turn/start', data: { turn: 3 } });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(activeTools.has('mcp__srva__ping'), true, 'srva must be active in ws-a before directory change');
     hangSessHungDisable = true;
     agents.splice(agents.indexOf(agentOld), 1);
     currentCwd = join(tmpDir, 'proj-b');
     ctx.emit('session/event', sessionA, { type: 'working-directory/change', data: { cwd: currentCwd } });
     await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal(activeTools.has('mcp__sessok__ping'), false, 'hung sesshung must not block releasing sibling sessok');
+    assert.equal(activeTools.has('mcp__srva__ping'), false, 'hung sesshung must not block releasing old-workspace always srva');
     assert.equal(activeTools.has('mcp__srvb__ping'), true, 'hung sesshung must not block waking srvb on directory change');
 
     // P2-2: Pause srvb's idle-ttl disable in flight, then invoke /mcp srvb before dormantKeys is marked.
@@ -1922,6 +1949,282 @@ test('smoke: OAuth refresh isolates hung sibling disable, reschedules next refre
     assert.match(slashWakeRes.text, /已唤醒休眠的自动注入连接.*srvb/);
     assert.doesNotMatch(slashWakeRes.text, /无需手动激活/);
     assert.equal(activeTools.has('mcp__srvb__ping'), true, '/mcp srvb during in-flight TTL disable must restore srvb');
+
+    await fork.dispose();
+    await ctx.fiber.dispose();
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevDshHome;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('smoke: OAuth refresh bounds hung Host provision() update, reschedules next refresh, and /mcp survives OAuth preemption', async (t) => {
+  if (!asarStatus.ok || !existsSync(join(DEFAULT_ASAR_DEPS_ROOT, 'node_modules', '@deepseek-ai', 'cordis', 'package.json'))) {
+    t.skip(`app.asar dependencies unavailable: ${asarStatus.reason || 'missing extracted packages'}`);
+    return;
+  }
+
+  const [{ Context }, plugin] = await Promise.all([
+    import('@deepseek-ai/cordis'),
+    import('../lib/index.js'),
+  ]);
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-mcp-smoke-oauth-prov-hung-'));
+  const prevDshHome = process.env.DSH_HOME;
+  const origFetch = globalThis.fetch;
+  process.env.DSH_HOME = tmpDir;
+
+  try {
+    const ctx = new Context();
+    const storage = makeFakeStorageDomain();
+    const seededDomain = await storage.open({
+      tables: {
+        connections: {},
+        grants: {},
+        catalog: {},
+        snapshots: {},
+        governance: {},
+        connection_scopes: {},
+        tool_catalog: {},
+        connection_statistics: {},
+        domain_groups: {},
+        tool_injection_overrides: {},
+      },
+    });
+    const now = Date.now();
+    const grantKey = 'grant:default:prov-hung';
+    await seededDomain.tables.get('grants').put(grantKey, {
+      key: grantKey,
+      issuer: 'https://oauth.example.test',
+      clientId: 'client-1',
+      tokenEndpointAuthMethod: 'none',
+      scope: 'mcp:tools',
+      account: 'default',
+      accessToken: 'tok-v1',
+      accessTokenExpiresAt: now + 1_120,
+      refreshToken: 'ref-v1',
+      authorizedResources: ['https://mcp.example.test/mcp'],
+      connectorIds: ['__json__'],
+      updatedAt: now - 5_000,
+    });
+    await seededDomain.tables.get('connections').put('conn-prov-hung', {
+      key: 'conn-prov-hung',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'provhung',
+      serverName: 'provhung',
+      transport: 'streamable-http',
+      url: 'https://mcp.example.test/hung',
+      headers: {},
+      auth: { mode: 'oauth', grantKey },
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    await seededDomain.tables.get('connections').put('conn-prov-ok', {
+      key: 'conn-prov-ok',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'provok',
+      serverName: 'provok',
+      transport: 'streamable-http',
+      url: 'https://mcp.example.test/ok',
+      headers: {},
+      auth: { mode: 'oauth', grantKey },
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    await seededDomain.tables.get('connections').put('conn-slash-race', {
+      key: 'conn-slash-race',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'slashrace',
+      serverName: 'slashrace',
+      transport: 'streamable-http',
+      url: 'https://mcp.example.test/race',
+      headers: {},
+      auth: { mode: 'oauth', grantKey },
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    await seededDomain.tables.get('connection_scopes').put('active', {
+      key: 'active',
+      version: 1,
+      revision: 1,
+      updatedAt: 1000,
+      history: [],
+      bindings: [
+        { connectionKey: 'conn-prov-hung', global: false, projects: ['ws-main'] },
+        { connectionKey: 'conn-prov-ok', global: false, projects: ['ws-main'] },
+        { connectionKey: 'conn-slash-race', global: false, projects: ['ws-race'] },
+      ],
+    });
+
+    const activeTools = new Set();
+    const loaderEvents = [];
+    const loaderEntries = new Map();
+    const registeredCommands = new Map();
+    const sessionMain = { id: 'sess-main', header: { cwd: join(tmpDir, 'proj-main') } };
+    const sessionRace = { id: 'sess-race', header: { cwd: join(tmpDir, 'proj-race') } };
+    const agentMain = { id: 'agent-main', session: sessionMain };
+    const agentRace = { id: 'agent-race', session: sessionRace };
+    const agents = [agentMain, agentRace];
+    let hangProvHungUpdate = false;
+    let pauseSlashRaceDisable = false;
+    let releaseSlashRaceDisable = null;
+    let tokenRefreshCount = 0;
+
+    globalThis.fetch = async (url) => {
+      const textUrl = String(url);
+      if (textUrl.includes('/.well-known/oauth-authorization-server')) {
+        return new Response(JSON.stringify({
+          issuer: 'https://oauth.example.test',
+          authorization_endpoint: 'https://oauth.example.test/authorize',
+          token_endpoint: 'https://oauth.example.test/token',
+          registration_endpoint: 'https://oauth.example.test/register',
+          revocation_endpoint: 'https://oauth.example.test/revoke',
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (textUrl === 'https://oauth.example.test/token') {
+        tokenRefreshCount += 1;
+        const expiresIn = tokenRefreshCount === 1 ? 1 : 3600;
+        return new Response(JSON.stringify({
+          access_token: `tok-v${tokenRefreshCount + 1}`,
+          refresh_token: `ref-v${tokenRefreshCount + 1}`,
+          expires_in: expiresIn,
+          token_type: 'Bearer',
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      throw new Error(`unexpected fetch url: ${textUrl}`);
+    };
+
+    ctx.provide('tools', {
+      definitions: () => [...activeTools].map((name) => ({ name })),
+      register: () => () => {},
+      guard: () => () => {},
+      restrict: () => () => {},
+    });
+    ctx.provide('storageDomain', storage);
+    ctx.provide('commands', {
+      register: (def) => {
+        registeredCommands.set(def.name, def);
+        return () => registeredCommands.delete(def.name);
+      },
+    });
+    ctx.provide('loader', {
+      entries: () => [...loaderEntries.values()],
+      resolve: (id) => {
+        const found = loaderEntries.get(id);
+        if (!found) throw new Error(`missing entry ${id}`);
+        return found;
+      },
+      create: async (entry) => {
+        loaderEntries.set(entry.id, { id: entry.id, options: { name: entry.name, config: entry.config, disabled: entry.disabled } });
+        loaderEvents.push({ op: 'create', id: entry.id, serverName: entry.config.serverName, disabled: entry.disabled, auth: entry.config?.headers?.Authorization ?? null });
+        if (!entry.disabled) activeTools.add(`mcp__${entry.config.serverName}__ping`);
+      },
+      update: async (id, patch) => {
+        const cur = loaderEntries.get(id);
+        const disabled = patch.disabled ?? cur.options.disabled;
+        const cfg = patch.config ?? cur.options.config;
+        if (!disabled && cfg.serverName === 'provhung' && hangProvHungUpdate) {
+          await new Promise(() => {});
+        }
+        if (disabled && cfg.serverName === 'slashrace' && pauseSlashRaceDisable) {
+          await new Promise((resolve) => { releaseSlashRaceDisable = resolve; });
+        }
+        loaderEntries.set(id, { id, options: { ...cur.options, config: cfg, disabled } });
+        loaderEvents.push({ op: 'update', id, serverName: cfg.serverName, disabled, auth: cfg?.headers?.Authorization ?? null });
+        const toolName = `mcp__${cfg.serverName}__ping`;
+        if (disabled) activeTools.delete(toolName);
+        else activeTools.add(toolName);
+      },
+      remove: async (id) => {
+        loaderEntries.delete(id);
+      },
+      disable: async () => {},
+      enable: async () => {},
+    });
+    ctx.provide('workspaceRegistry', {
+      list: () => [
+        { id: 'ws-main', path: join(tmpDir, 'proj-main'), sessionIds: ['agent-main', 'sess-main'] },
+        { id: 'ws-race', path: join(tmpDir, 'proj-race'), sessionIds: ['agent-race', 'sess-race'] },
+      ],
+      get: (id) => ({ id }),
+      findByPath: () => null,
+    });
+    ctx.provide('agents', {
+      list: () => agents,
+      get: (id) => agents.find((a) => a.id === id),
+    });
+
+    const fork = ctx.plugin(plugin, {
+      catalogUrl: '',
+      persistSecrets: true,
+      openBrowser: false,
+      deferAlwaysUntilWorkspace: true,
+      idleReleaseTtlMs: 80,
+      requestTimeoutMs: 60,
+      refreshSkewMs: 1_000,
+      __sessionToolGrantsDisabled: true,
+      __metricsDisabled: true,
+    });
+    await fork;
+    assert.equal(activeTools.has('mcp__provhung__ping'), true);
+    assert.equal(activeTools.has('mcp__provok__ping'), true);
+    assert.equal(activeTools.has('mcp__slashrace__ping'), true);
+
+    // Wait for slashrace to enter paused TTL disable BEFORE refresh #1 fires (~120ms),
+    // while keeping provhung + provok alive so provhung hits hung provision() during refresh #1.
+    pauseSlashRaceDisable = true;
+    releaseSlashRaceDisable = null;
+    hangProvHungUpdate = true;
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    ctx.emit('session/event', sessionMain, { type: 'turn/start', data: { turn: 1 } });
+
+    const disableDeadline = Date.now() + 500;
+    while (typeof releaseSlashRaceDisable !== 'function' && Date.now() < disableDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(typeof releaseSlashRaceDisable, 'function', 'slashrace must pause in TTL disable');
+
+    // Explicit /mcp slashrace arrives FIRST while disable is paused, BEFORE refresh #1 enters OAuth barrier.
+    const mcpCmd = registeredCommands.get('mcp');
+    const slashPromise = mcpCmd.handler({ rawInput: '/mcp slashrace', agent: agentRace });
+
+    // Wait for refresh #1 to fetch token (provhung enters hung provision(), slashrace enters external barrier behind /mcp),
+    // then release slashrace disable. Refresh #1 bounds provhung to 60ms so refresh #2 still fires!
+    const r1Deadline = Date.now() + 1_500;
+    while (tokenRefreshCount < 1 && Date.now() < r1Deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(tokenRefreshCount >= 1);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    pauseSlashRaceDisable = false;
+    releaseSlashRaceDisable();
+
+    const slashRes = await slashPromise;
+    assert.equal(slashRes.kind, 'success');
+    assert.match(slashRes.text, /已唤醒休眠的自动注入连接.*slashrace/);
+    assert.doesNotMatch(slashRes.text, /无需手动激活/);
+    assert.equal(activeTools.has('mcp__slashrace__ping'), true, '/mcp must still wake slashrace even after OAuth preemption');
+
+    // Wait for refresh #2 (proving hung provision() on provhung did not block scheduleRefresh or clear refreshPromise).
+    const r2Deadline = Date.now() + 2_000;
+    while (tokenRefreshCount < 2 && Date.now() < r2Deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      ctx.emit('session/event', sessionMain, { type: 'turn/start', data: { turn: 2 } });
+    }
+    assert.ok(tokenRefreshCount >= 2, `scheduleRefresh must advance past hung provision() (count=${tokenRefreshCount})`);
+    const provOkUpdates = loaderEvents.filter((e) => e.serverName === 'provok' && e.disabled === false);
+    assert.ok(provOkUpdates.some((e) => e.auth === 'Bearer tok-v2'), 'provok must still receive tok-v2');
 
     await fork.dispose();
     await ctx.fiber.dispose();

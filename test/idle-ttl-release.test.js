@@ -1298,3 +1298,73 @@ test('timeout: ensureProvisioned still honors releaseTimeoutMs when beginExterna
     h.dispose();
   }
 });
+
+test('scope-governed session -> always registers deferredKeys so exit reclaims even without TTL', async () => {
+  const rec = sessionRecord({ key: 'json-gov-mode', serverName: 'govmode' });
+  const records = [rec];
+  const h = createHarness({
+    records,
+    idleTtlMs: 0,
+    isGovernedByScope: () => true,
+  });
+  try {
+    assert.equal(h.controller.isDeferred(rec), false);
+    const alwaysRec = { ...rec, injectionMode: 'always' };
+    records[0] = alwaysRec;
+    await h.controller.onModeChanged(alwaysRec);
+    assert.equal(h.controller.isDeferred(alwaysRec), true, 'governed session->always must register deferredKeys');
+    const rel = await h.controller.releaseIfIdle(alwaysRec, { immediate: true, reason: 'directory' });
+    assert.equal(rel.released, true, 'governed always from session->always must reclaim on exit');
+    assert.equal(h.controller.isDormant(alwaysRec), true);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('concurrency: followSuperseded wake retries after external provision skips dormant connection', async () => {
+  const rec = alwaysRecord({ key: 'json-follow-sup', serverName: 'followsup' });
+  let releaseDisable;
+  let provCalls = 0;
+  const h = createHarness({
+    records: [rec],
+    idleTtlMs: 30,
+    pollIntervalMs: 5,
+    disableImpl: (_r, toolNames) => new Promise((resolve) => {
+      releaseDisable = () => {
+        toolNames.delete('mcp__followsup__ping');
+        resolve();
+      };
+    }),
+    provisionImpl: (_r, toolNames) => {
+      provCalls += 1;
+      toolNames.add('mcp__followsup__ping');
+      return Promise.resolve();
+    },
+  });
+  try {
+    await h.controller.ensureProvisioned(rec);
+    provCalls = 0;
+    await wait(45);
+    assert.equal(typeof releaseDisable, 'function');
+
+    // Wake arrives first during in-flight disable, then external (e.g. OAuth) enters barrier.
+    const wakeP = h.controller.ensureProvisioned(rec, { followSuperseded: true, timeoutMs: 200 });
+    await wait(10);
+    const extP = h.controller.beginExternalProvision(rec);
+    await wait(10);
+
+    // Disable finishes -> wake yields superseded -> OAuth sees dormant & skips -> wake retries and provisions!
+    releaseDisable();
+    await extP;
+    assert.equal(h.controller.isDormant(rec), true);
+    h.controller.endExternalProvision(rec, { flushRelease: false });
+
+    const wakeRes = await wakeP;
+    assert.equal(wakeRes.provisioned, true);
+    assert.equal(wakeRes.toolCount, 1);
+    assert.equal(provCalls, 1);
+    assert.equal(h.controller.isDormant(rec), false);
+  } finally {
+    h.dispose();
+  }
+});

@@ -486,6 +486,40 @@ test('/mcp <server> wakes always and session connections whose disable is in fli
   assert.deepEqual(notedKeys, ['json-live']);
 });
 
+test('/mcp <server> retries superseded wake and never falsely reports alwaysManaged if preempted', async () => {
+  const records = [
+    { key: 'json-qmd', serverName: 'qmd', name: 'QMD', injectionMode: 'always', enabled: true },
+    { key: 'json-stuck', serverName: 'stuck', name: 'Stuck', injectionMode: 'always', enabled: true },
+  ];
+  const toolNames = [];
+  let qmdCalls = 0;
+  const h = createHarness({
+    records,
+    toolNames,
+    isDormant: () => true,
+    ensureProvisioned: async (r) => {
+      if (r.key === 'json-qmd') {
+        qmdCalls += 1;
+        if (qmdCalls === 1) return { provisioned: false, toolCount: 0, superseded: true };
+        toolNames.push('mcp__qmd__query');
+        return { provisioned: true, toolCount: 1 };
+      }
+      return { provisioned: false, toolCount: 0, superseded: true };
+    },
+  });
+
+  const resOk = await h.command().handler({ rawInput: '/mcp qmd', agent: h.agent });
+  assert.equal(resOk.kind, 'success');
+  assert.equal(qmdCalls, 2);
+  assert.match(resOk.text, /已唤醒休眠的自动注入连接.*qmd/);
+  assert.doesNotMatch(resOk.text, /无需手动激活/);
+
+  const resStuck = await h.command().handler({ rawInput: '/mcp stuck', agent: h.agent });
+  assert.equal(resStuck.kind, 'error');
+  assert.match(resStuck.text, /stuck\(唤醒被并发重配抢占/);
+  assert.doesNotMatch(resStuck.text, /无需手动激活/);
+});
+
 test('/mcp-connector/slash-catalog fails closed when sessionId is missing or unresolved, and reports tool statuses', async () => {
   const records = [
     { key: 'json-tmdb', serverName: 'tmdb', name: 'TMDB', injectionMode: 'session', enabled: true },
