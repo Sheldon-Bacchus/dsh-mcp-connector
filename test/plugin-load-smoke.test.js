@@ -2649,18 +2649,20 @@ test('smoke: T4 cold/warm tools apply under the real dsh-tools ToolsService.regi
   }
 });
 
-test('smoke: P1-3/P1-4/P1-2 snapshot provision rollback, cross-process OAuth journal adoption, and tokenless execute lease', async (t) => {
+test('smoke: P1-3/P1-4/P1-2 independent snapshot provision rollback, disk GrantJournal adoption, and tokenless execute lease', async (t) => {
   if (!asarStatus.ok || !existsSync(join(DEFAULT_ASAR_DEPS_ROOT, 'node_modules', '@deepseek-ai', 'cordis', 'package.json'))) {
     t.skip(`app.asar dependencies unavailable: ${asarStatus.reason || 'missing extracted packages'}`);
     return;
   }
 
-  const [{ Context }, plugin] = await Promise.all([
+  const [{ Context }, { GrantJournal }, plugin] = await Promise.all([
     import('@deepseek-ai/cordis'),
+    import('../lib/grant-journal.js'),
     import('../lib/index.js'),
   ]);
 
   const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-mcp-t4-regression-'));
+  const journalDir = join(tmpDir, 'grant-journal');
   const prevDshHome = process.env.DSH_HOME;
   const origFetch = globalThis.fetch;
   process.env.DSH_HOME = tmpDir;
@@ -2690,12 +2692,29 @@ test('smoke: P1-3/P1-4/P1-2 snapshot provision rollback, cross-process OAuth jou
       scope: 'read',
       account: 'default',
       accessToken: 'tok-v1',
-      accessTokenExpiresAt: now + 90,
+      accessTokenExpiresAt: now + 180,
       refreshToken: 'ref-v1',
       authorizedResources: ['https://mcp.example.test/mcp'],
       connectorIds: ['__json__'],
       updatedAt: now - 5_000,
     });
+    const dormantSnapRec = {
+      key: 'conn-snap-dormant',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'snapdormant',
+      serverName: 'snapdormant',
+      transport: 'stdio',
+      command: 'node',
+      args: ['-e', 'snap-orig'],
+      env: {},
+      cwd: '',
+      headers: {},
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
     const dormantOAuthRec = {
       key: 'conn-journal-oauth',
       connectorId: '__json__',
@@ -2728,6 +2747,7 @@ test('smoke: P1-3/P1-4/P1-2 snapshot provision rollback, cross-process OAuth jou
       createdAt: 1000,
       updatedAt: 1000,
     };
+    await seededDomain.tables.get('connections').put(dormantSnapRec.key, dormantSnapRec);
     await seededDomain.tables.get('connections').put(dormantOAuthRec.key, dormantOAuthRec);
     await seededDomain.tables.get('connections').put(tokenlessRec.key, tokenlessRec);
     await seededDomain.tables.get('connection_scopes').put('active', {
@@ -2737,6 +2757,7 @@ test('smoke: P1-3/P1-4/P1-2 snapshot provision rollback, cross-process OAuth jou
       updatedAt: 1000,
       history: [],
       bindings: [
+        { connectionKey: dormantSnapRec.key, global: false, projects: ['ws-snap'] },
         { connectionKey: dormantOAuthRec.key, global: false, projects: ['ws-a'] },
         { connectionKey: tokenlessRec.key, global: false, projects: ['ws-b'] },
       ],
@@ -2746,9 +2767,9 @@ test('smoke: P1-3/P1-4/P1-2 snapshot provision rollback, cross-process OAuth jou
       createdAt: 500,
       updatedAt: 500,
       reason: 'manual',
-      targetKeys: [dormantOAuthRec.key, tokenlessRec.key],
+      targetKeys: [dormantSnapRec.key, tokenlessRec.key],
       records: [
-        { ...dormantOAuthRec, url: 'https://mcp.example.test/v2' },
+        { ...dormantSnapRec, args: ['-e', 'snap-v2'] },
         { ...tokenlessRec, args: ['-e', 'fail-prov'] },
       ],
       absentKeys: [],
@@ -2758,6 +2779,7 @@ test('smoke: P1-3/P1-4/P1-2 snapshot provision rollback, cross-process OAuth jou
     const activeTools = new Set();
     const loaderEntries = new Map();
     const registeredTools = new Map();
+    const sessionSnap = { id: 'sess-snap', header: { cwd: join(tmpDir, 'proj-snap') } };
     const sessionA = { id: 'sess-a', header: { cwd: join(tmpDir, 'proj-a') } };
     const sessionB = { id: 'sess-b', header: { cwd: join(tmpDir, 'proj-b') } };
     const agentB = { id: 'agent-b', session: sessionB };
@@ -2812,10 +2834,11 @@ test('smoke: P1-3/P1-4/P1-2 snapshot provision rollback, cross-process OAuth jou
     });
     ctx.provide('workspaceRegistry', {
       list: () => [
+        { id: 'ws-snap', path: join(tmpDir, 'proj-snap'), sessionIds: [] },
         { id: 'ws-a', path: join(tmpDir, 'proj-a'), sessionIds: [] },
         { id: 'ws-b', path: join(tmpDir, 'proj-b'), sessionIds: ['agent-b', 'sess-b'] },
       ],
-      get: (id) => (id === 'ws-a' || id === 'ws-b' ? { id } : null),
+      get: (id) => (['ws-snap', 'ws-a', 'ws-b'].includes(id) ? { id } : null),
       findByPath: () => null,
     });
     ctx.provide('agents', {
@@ -2830,6 +2853,7 @@ test('smoke: P1-3/P1-4/P1-2 snapshot provision rollback, cross-process OAuth jou
     const fork = ctx.plugin(plugin, {
       catalogUrl: '',
       persistSecrets: true,
+      __grantJournalDir: journalDir,
       openBrowser: false,
       deferAlwaysUntilWorkspace: true,
       idleReleaseTtlMs: 45,
@@ -2839,18 +2863,26 @@ test('smoke: P1-3/P1-4/P1-2 snapshot provision rollback, cross-process OAuth jou
     });
     await fork;
 
-    // 1. P1-3: snapshot restore fails at provision stage while rolling back dormant journaloauth -> must restore original enabled fingerprint.
+    // 1. P1-3 (isolated, NO OAuth involvement): snapshot restore fails at provision stage while rolling back dormant snapdormant ->
+    // must restore original enabled fingerprint so immediate turn/start wakes snapdormant cleanly without generation mismatch.
     const snapshotTool = registeredTools.get('mcp_connector_snapshot');
     assert.ok(snapshotTool);
-    assert.equal(activeTools.has('mcp__journaloauth__ping'), false, 'journaloauth must start dormant (no ws-a session)');
+    assert.equal(activeTools.has('mcp__snapdormant__ping'), false, 'snapdormant must start dormant');
     failUpdateServer = 'tokenless';
     const restoreRes = await snapshotTool.execute({ action: 'restore', snapshotId: 'snap-fail-prov' });
     failUpdateServer = null;
     assert.equal(restoreRes.ok, false);
-    assert.equal(activeTools.has('mcp__journaloauth__ping'), false);
+    assert.equal(activeTools.has('mcp__snapdormant__ping'), false);
 
-    // 2. P1-4: simulate another DSH process rotating the OAuth grant in the store before scheduled refresh fires.
-    await seededDomain.tables.get('grants').put(grantKey, {
+    agents.push({ id: 'agent-snap', session: sessionSnap });
+    ctx.emit('session/event', sessionSnap, { type: 'turn/start', data: { turn: 1 } });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(activeTools.has('mcp__snapdormant__ping'), true, 'rolled-back dormant non-OAuth snapdormant must wake immediately without generation mismatch');
+
+    // 2. P1-4 (disk GrantJournal ONLY — fake grants table stays stale with tok-v1!):
+    // simulate another DSH process writing rotated token ONLY to the disk journal file before scheduled refresh fires.
+    const externalJournal = new GrantJournal({ rootDir: journalDir });
+    await externalJournal.put({
       key: grantKey,
       issuer: 'https://issuer.example.test',
       clientId: 'cid',
@@ -2863,18 +2895,19 @@ test('smoke: P1-3/P1-4/P1-2 snapshot provision rollback, cross-process OAuth jou
       connectorIds: ['__json__'],
       updatedAt: Date.now() + 1_000,
     });
-    await new Promise((resolve) => setTimeout(resolve, 110));
+    // Confirm domain grants table still holds stale tok-v1
+    assert.equal((await seededDomain.tables.get('grants').get(grantKey))?.accessToken, 'tok-v1');
+    await new Promise((resolve) => setTimeout(resolve, 200));
 
-    // Wake journaloauth in ws-a: must succeed with tok-cross-proc and NOT fail with "MCP provision generation changed".
+    // Wake journaloauth in ws-a: must adopt disk journal tok-cross-proc, update fingerprint, and wake cleanly.
     agents.push({ id: 'agent-a', session: sessionA });
     ctx.emit('session/event', sessionA, { type: 'turn/start', data: { turn: 1 } });
     await new Promise((resolve) => setTimeout(resolve, 40));
-    assert.equal(activeTools.has('mcp__journaloauth__ping'), true, 'journaloauth must wake cleanly after rollback and cross-process OAuth journal adoption');
+    assert.equal(activeTools.has('mcp__journaloauth__ping'), true, 'journaloauth must wake cleanly after disk GrantJournal adoption');
     const oauthEntry = [...loaderEntries.values()].find((e) => e.options?.config?.serverName === 'journaloauth');
     assert.equal(oauthEntry?.options?.config?.headers?.Authorization, 'Bearer tok-cross-proc');
 
     // 3. P1-2: tokenless tools/execute call must suspend TTL, keep connection alive while running, and settle via noteCallSettled.
-    // Re-wake tokenless in ws-b first (its 45ms TTL elapsed during step 2's 110ms wait).
     ctx.emit('session/event', sessionB, { type: 'turn/start', data: { turn: 1 } });
     await new Promise((resolve) => setTimeout(resolve, 25));
     assert.equal(activeTools.has('mcp__tokenless__ping'), true);

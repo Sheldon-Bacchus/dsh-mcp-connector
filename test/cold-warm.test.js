@@ -8,6 +8,7 @@ import { createToolCatalogRecord, toolCatalogCacheView } from '../lib/tool-catal
 import { createColdTargetGate } from '../lib/cold-warm.js';
 import { listMcpTools } from '../lib/mcp-http.js';
 import { probeStdioInitialization } from '../lib/mcp-validation.js';
+import { buildEntryConfig } from '../lib/mcp-provision.js';
 import { registerTools } from '../lib/tools.js';
 
 const target = { connectionKey: 'fixture', publicName: 'mcp__fixture__read' };
@@ -386,4 +387,120 @@ test('P2-2: listMcpTools and probeStdioInitialization reject invalid non-string 
     assert.equal(stdioRes.ok, false, `stdio probe must reject nextCursor=${JSON.stringify(badCursor)}`);
     assert.equal(stdioRes.kind, 'tool-list');
   }
+});
+
+test('P1-1: targetFlight disables abandoned mount on tool verification timeout and across chained cancelled flights', async () => {
+  // Case A: provision completes while dormant, target tool never appears -> PROVISION_TIMEOUT must disable abandoned mount
+  const record = { key: 'k-warm-timeout', serverName: 'warmtimeout', enabled: true, injectionMode: 'session' };
+  const defs = new Map();
+  let disableCount = 0;
+  const controller = createLazySpawnController({ tools: { definitions: () => [...defs.values()] } }, {
+    pollIntervalMs: 5,
+    getRecord: (key) => (key === record.key ? record : null),
+    provision: (rec, opts) => controller.runConnectionTransition(rec.key, async () => {
+      controller.noteProvision(rec.key);
+      opts.capturePrevious?.(controller.provisionEpoch(rec.key));
+      // Host mounts server (with other tool), but target tool was removed on server
+      defs.set('mcp__warmtimeout__other', { name: 'mcp__warmtimeout__other' });
+    }),
+    disable: async () => {
+      disableCount += 1;
+      defs.clear();
+    },
+  });
+  try {
+    await controller.ensureDormantAtStartup(record);
+    disableCount = 0;
+    const outcome = await controller.ensureProvisioned(record, {
+      targetPublicName: 'mcp__warmtimeout__missing',
+      timeoutMs: 30,
+      generation: controller.configEpoch(record.key),
+      check: () => ({ ok: true, record }),
+    });
+    assert.equal(outcome.code, 'PROVISION_TIMEOUT');
+    await delay(20);
+    assert.equal(disableCount, 1, 'unverified targetFlight timeout must disable dormant mount');
+    assert.equal(controller.isDormant(record), true);
+  } finally {
+    controller.dispose();
+  }
+
+  // Case B: flight1 cancelled after starting provision, replaced by flight2, flight2 cancelled before flight1 finishes
+  const record2 = { key: 'k-warm-chain', serverName: 'warmchain', enabled: true, injectionMode: 'session' };
+  const defs2 = new Map();
+  let disableCount2 = 0;
+  const prov1Entered = Promise.withResolvers();
+  const prov1Release = Promise.withResolvers();
+  const controller2 = createLazySpawnController({ tools: { definitions: () => [...defs2.values()] } }, {
+    pollIntervalMs: 5,
+    getRecord: (key) => (key === record2.key ? record2 : null),
+    provision: (rec, opts) => controller2.runConnectionTransition(rec.key, async () => {
+      controller2.noteProvision(rec.key);
+      opts.capturePrevious?.(controller2.provisionEpoch(rec.key));
+      prov1Entered.resolve();
+      await prov1Release.promise;
+      defs2.set('mcp__warmchain__ping', { name: 'mcp__warmchain__ping' });
+    }),
+    disable: async () => {
+      disableCount2 += 1;
+      defs2.clear();
+    },
+  });
+  try {
+    await controller2.ensureDormantAtStartup(record2);
+    disableCount2 = 0;
+    const abort1 = new AbortController();
+    const wake1 = controller2.ensureProvisioned(record2, {
+      targetPublicName: 'mcp__warmchain__ping',
+      timeoutMs: 200,
+      generation: controller2.configEpoch(record2.key),
+      check: () => ({ ok: true, record: record2 }),
+      signal: abort1.signal,
+    });
+    await prov1Entered.promise;
+
+    abort1.abort();
+    assert.equal((await wake1).code, 'PROVISION_FAILED');
+
+    const abort2 = new AbortController();
+    const wake2 = controller2.ensureProvisioned(record2, {
+      targetPublicName: 'mcp__warmchain__ping',
+      timeoutMs: 200,
+      generation: controller2.configEpoch(record2.key),
+      check: () => ({ ok: true, record: record2 }),
+      signal: abort2.signal,
+    });
+    abort2.abort();
+    assert.equal((await wake2).code, 'PROVISION_FAILED');
+
+    prov1Release.resolve();
+    await delay(25);
+    assert.equal(controller2.isProvisioning(record2), false);
+    assert.equal(disableCount2, 1, 'chained cancelled flight2 must still clean up flight1 Host mount');
+    assert.equal(controller2.isDormant(record2), true);
+  } finally {
+    prov1Release.resolve();
+    controller2.dispose();
+  }
+});
+
+test('P1-2/P2: dispose rejects waiting runConnectionTransition without executing queued action', async () => {
+  const controller = createLazySpawnController({ tools: { definitions: () => [] } }, {});
+  const lease = controller.beginCall('k-disp', controller.getCallLifecycle('k-disp'));
+  assert.ok(lease);
+  let actionCalled = false;
+  const transPromise = controller.runConnectionTransition('k-disp', () => {
+    actionCalled = true;
+  });
+  await delay(10);
+  controller.dispose();
+  await assert.rejects(transPromise, /disposed/);
+  assert.equal(actionCalled, false, 'disposed controller must not invoke queued transition action');
+  controller.endCall(lease, 'cancelled');
+});
+
+test('P1: buildEntryConfig passes startupTimeoutMs for streamable-http when specified', () => {
+  const rec = { key: 'http-1', serverName: 'http1', transport: 'streamable-http', url: 'https://mcp.example.test/mcp' };
+  assert.equal('startupTimeoutMs' in buildEntryConfig(rec, new Map()), false);
+  assert.equal(buildEntryConfig(rec, new Map(), { startupTimeoutMs: 4321 }).startupTimeoutMs, 4321);
 });
