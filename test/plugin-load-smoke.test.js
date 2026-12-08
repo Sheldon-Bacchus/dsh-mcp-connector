@@ -2607,7 +2607,7 @@ test('smoke: T4 cold/warm tools apply under the real dsh-tools ToolsService.regi
 
       const defs = ctx.tools.definitions();
       const registered = new Map(defs.map((def) => [def.name, def]));
-      const expectedCount = compactManagementTools ? 3 : 26;
+      const expectedCount = compactManagementTools ? 3 : 27;
       assert.equal(registered.size, expectedCount, `expected ${expectedCount} tools registered for compact=${compactManagementTools}, got ${registered.size}: ${[...registered.keys()].join(', ')}`);
 
       // T4 能力：唤醒工具与刷新目录动作必须真的通过真实 ToolsService.register 校验。
@@ -2618,6 +2618,19 @@ test('smoke: T4 cold/warm tools apply under the real dsh-tools ToolsService.regi
       const sessionTools = registered.get('mcp_connector_session_tools');
       assert.ok(sessionTools, `mcp_connector_session_tools must be registered (compact=${compactManagementTools})`);
       assert.ok(sessionTools.parameters.properties.action.enum.includes('refresh-catalog'), 'session tools must expose refresh-catalog');
+
+      // 外部 MCP 同步工具：必须带完整 output 契约，且 compact 模式不暴露。
+      const syncExternal = registered.get('mcp_connector_sync_external');
+      if (compactManagementTools) {
+        assert.equal(syncExternal, undefined, 'compact mode must not expose mcp_connector_sync_external');
+      } else {
+        assert.ok(syncExternal, 'mcp_connector_sync_external must be registered under the real dsh-tools contract');
+        assert.ok(syncExternal.output && typeof syncExternal.output.render === 'function');
+        assert.deepEqual(syncExternal.parameters.required, ['action']);
+        assert.deepEqual(syncExternal.parameters.properties.action.enum, ['scan', 'import']);
+        assert.equal(syncExternal.parameters.additionalProperties, false);
+        validateJsonSchemaValue(syncExternal.output.schema, { ok: true, message: 'x', detail: { items: [], skipped: [] } });
+      }
 
       // 真实 dsh-tools validateJsonSchemaValue 校验成功与失败输出结构。
       const readyOut = { ready: true, nextInferenceBoundary: true };

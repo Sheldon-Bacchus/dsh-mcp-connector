@@ -548,6 +548,13 @@
   main::-webkit-scrollbar-track, .detail-body::-webkit-scrollbar-track, .tools-list::-webkit-scrollbar-track { background: transparent; }
   main::-webkit-scrollbar-thumb, .detail-body::-webkit-scrollbar-thumb, .tools-list::-webkit-scrollbar-thumb { background: #d1d5db; border-radius: 3px; }
   main::-webkit-scrollbar-thumb:hover, .detail-body::-webkit-scrollbar-thumb:hover, .tools-list::-webkit-scrollbar-thumb:hover { background: #9ca3af; }
+  /* 本机扫描结果列表：勾选项 + 状态标签 */
+  .scan-list { max-height: 320px; overflow: auto; border: 1px solid rgba(128,128,128,.28); border-radius: 8px; padding: 6px 10px; margin: 8px 0; }
+  .scan-row { padding: 6px 2px; border-bottom: 1px solid rgba(128,128,128,.14); }
+  .scan-row:last-child { border-bottom: 0; }
+  .scan-row label { display: flex; gap: 8px; align-items: flex-start; cursor: pointer; }
+  .scan-row.scan-bad { opacity: .62; }
+  .scan-meta { color: #8a8f98; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -649,6 +656,8 @@
     connect: 145_000,
     configure: 145_000,
     importJson: 145_000,
+    scanExternalMcp: 30_000,
+    importExternalMcp: 145_000,
     reconfigureConnection: 145_000,
     applyLocalOverrides: 145_000,
     installFromUrl: 145_000,
@@ -691,6 +700,28 @@
   // 的扁平映射（与 lib/i18n/locales/en/*.js 同一约定）。缺项回退中文原文，绝不空白。
   // 少量同名中文在不同上下文需要不同英文时，用 LABELS 的 key 单独提供词条。
   MESSAGES.en = {
+  "本机扫描": "Scan this machine",
+  "从本机扫描导入": "Import from a local scan",
+  "扫描本机配置": "Scan local configuration",
+  "正在扫描本机配置…": "Scanning local configuration…",
+  "注入模式": "Injection mode",
+  "按会话按需启用（推荐）": "Enable per session on demand (recommended)",
+  "常驻注入": "Always inject",
+  "按会话按需启用：只在会话真正用到时拉起进程；常驻注入：导入后立即注入并保持在位。": "Per session on demand: the process starts only when a session actually uses it. Always inject: tools are injected right after import and stay in place.",
+  "导入选中项": "Import selected",
+  "可导入": "Importable",
+  "已纳管": "Already managed",
+  "宿主已挂载冲突": "Host mount conflict",
+  "含 !!js 表达式不可直导": "Contains a !!js expression; cannot import directly",
+  "明文 HTTP 仅允许回环地址": "Plain HTTP is allowed on loopback addresses only",
+  "缺少 command 或 url": "Missing command or url",
+  "不可导入": "Not importable",
+  "推荐项目：{name}": "Suggested project: {name}",
+  "推荐全局": "Suggested global",
+  "请至少勾选一项可导入的服务": "Select at least one importable service",
+  "正在导入…": "Importing…",
+  " · 凭据键 {keys}（值不返回）": " · credential keys {keys} (values are not returned)",
+  "只读取白名单里的本机配置：DSH 会话级、工作区 .mcp.json、cordis.patch.yml、运行时挂载，以及 Claude Code / Cursor / VS Code / Windsurf / Gemini CLI / Codex CLI。不上传任何内容，结果不含凭据取值。": "Reads only allowlisted local configuration: DSH session-level, workspace .mcp.json, cordis.patch.yml, runtime mounts, plus Claude Code, Cursor, VS Code, Windsurf, Gemini CLI, and Codex CLI. Nothing is uploaded and results contain no credential values.",
   "进行身份验证": "Authenticate",
   "取消授权": "Cancel authorization",
   "无凭据的 HTTP 服务会自动检测 OAuth；导入后在已安装页逐项进行身份验证，不会同时打开多个授权窗口。": "HTTP services without credentials are checked for OAuth. Authenticate each connection in Installed after import. Authorization windows are not opened in bulk.",
@@ -1830,6 +1861,17 @@
     return { scope: 'global' };
   }
 
+  /** 外部扫描候选的状态标签：与 lib 的稳定 skipReason 代码一一对应。 */
+  function externalStatusLabel(item) {
+    if (item.importable) return t('可导入');
+    if (item.alreadyManaged) return t('已纳管');
+    if (item.hostConflict) return t('宿主已挂载冲突');
+    if (item.hasJsExpr) return t('含 !!js 表达式不可直导');
+    if (item.skipReason === 'insecure-url') return t('明文 HTTP 仅允许回环地址');
+    if (item.skipReason === 'unusable-config') return t('缺少 command 或 url');
+    return t('不可导入');
+  }
+
   function workspaceParams() {
     return currentWorkspace ? { workspaceId: currentWorkspace.workspaceId } : {};
   }
@@ -2962,6 +3004,7 @@
       <button type="button" class="${active === 'json' ? 'active' : ''}" onclick="window.__mcp.openAdd('json')">${t('导入 JSON')}</button>
       <button type="button" class="${active === 'manual' ? 'active' : ''}" onclick="window.__mcp.openAdd('manual')">${t('手动配置')}</button>
       <button type="button" class="${active === 'url' ? 'active' : ''}" onclick="window.__mcp.openAdd('url')">${t('市场卡片')}</button>
+      <button type="button" class="${active === 'scan' ? 'active' : ''}" onclick="window.__mcp.openAdd('scan')">${t('本机扫描')}</button>
     </div>`;
   }
 
@@ -3107,6 +3150,20 @@
         <div class="m-actions"><button class="btn ghost" type="button" onclick="window.__mcp.closeModal()">${t('取消')}</button><button class="btn" type="button" onclick="window.__mcp.submitImport()">${t('校验并导入')}</button></div>`);
       return;
     }
+    if (mode === 'scan') {
+      openModal(t('添加 MCP 连接'), `${addTabs(mode)}
+        <p class="field-help">${t('只读取白名单里的本机配置：DSH 会话级、工作区 .mcp.json、cordis.patch.yml、运行时挂载，以及 Claude Code / Cursor / VS Code / Windsurf / Gemini CLI / Codex CLI。不上传任何内容，结果不含凭据取值。')}</p>
+        <div class="m-actions" style="justify-content:flex-start"><button class="btn ghost" type="button" onclick="window.__mcp.scanExternal()">${t('扫描本机配置')}</button></div>
+        <div id="scan-results"><div class="field-help">${t('正在扫描本机配置…')}</div></div>
+        ${scopeFieldHtml({ id: 'scan-scope' })}
+        <label for="scan-injection">${t('注入模式')}</label><select id="scan-injection"><option value="session">${t('按会话按需启用（推荐）')}</option><option value="always">${t('常驻注入')}</option></select>
+        <div class="field-help">${t('按会话按需启用：只在会话真正用到时拉起进程；常驻注入：导入后立即注入并保持在位。')}</div>
+        <div class="inline-error" id="modal-error" tabindex="-1"></div>
+        <div class="m-actions"><button class="btn ghost" type="button" onclick="window.__mcp.closeModal()">${t('取消')}</button><button class="btn" type="button" onclick="window.__mcp.submitExternal()">${t('导入选中项')}</button></div>`);
+      void window.__mcp.scanExternal();
+      return;
+    }
+
     if (mode === 'url') {
       openModal(t('添加 MCP 连接'), `${addTabs(mode)}
         <p class="field-help">${t('粘贴厂商提供的 ConnectorDescriptor JSON 地址。安装成功后会作为卡片显示在本机「市场」。')}</p>
@@ -3665,6 +3722,41 @@
       catch (error) { showModalError(error.message); return; }
       setModalBusy(true);
       const r = await call('importJson', { json, ...scopeParams });
+      setModalBusy(false);
+      if (!r.ok) { showModalError(r.message); return; }
+      markCommunityCtaEligible();
+      closeModal(); showToast(r.message, true); view = 'installed'; syncTabs(); await refresh();
+    },
+    async scanExternal() {
+      const box = $('#scan-results');
+      if (!box) return;
+      box.innerHTML = '<div class="field-help">' + esc(t('正在扫描本机配置…')) + '</div>';
+      const r = await call('scanExternalMcp', { workspaceId: currentWorkspace?.workspaceId, includeManaged: false });
+      if (!r.ok) { box.innerHTML = '<div class="inline-error">' + esc(r.message) + '</div>'; return; }
+      const items = r.detail?.items ?? [];
+      if (!items.length) { box.innerHTML = '<div class="field-help">' + esc(r.message) + '</div>'; return; }
+      const rows = items.map((item) => {
+        const status = externalStatusLabel(item);
+        const scope = item.suggestedScope === 'project'
+          ? t('推荐项目：{name}', { name: item.suggestedWorkspaceTitle || item.suggestedWorkspaceId || '?' })
+          : t('推荐全局');
+        const endpoint = item.transport === 'stdio' ? item.commandPreview : item.urlPreview;
+        const keys = [...(item.envKeys ?? []), ...(item.headerKeys ?? [])];
+        const keyNote = keys.length ? t(' · 凭据键 {keys}（值不返回）', { keys: keys.join(', ') }) : '';
+        return '<div class="scan-row' + (item.importable ? '' : ' scan-bad') + '"><label><input type="checkbox" data-scan-key="' + esc(item.scanKey) + '" data-scan-name="' + esc(item.name) + '" data-scan-source="' + esc(item.sourceId) + '"' + (item.importable ? ' checked' : ' disabled') + ' /><span><strong>' + esc(item.name) + '</strong> <span class="scan-meta">' + esc(item.transport || '?') + ' · ' + esc(status) + ' · ' + esc(scope) + '</span><br><span class="scan-meta">' + esc(item.sourceLabel || item.sourceId) + ' · ' + esc(endpoint || '') + esc(keyNote) + '</span></span></label></div>';
+      }).join('');
+      box.innerHTML = '<div class="field-help">' + esc(r.message) + '</div><div class="scan-list">' + rows + '</div>';
+    },
+    async submitExternal() {
+      const picked = [...document.querySelectorAll('#scan-results input[data-scan-key]:checked')];
+      if (!picked.length) { showModalError(t('请至少勾选一项可导入的服务')); return; }
+      let scopeParams;
+      try { scopeParams = selectedScopeParams('scan-scope'); }
+      catch (error) { showModalError(error.message); return; }
+      const injectionMode = $('#scan-injection')?.value === 'always' ? 'always' : 'session';
+      const items = picked.map((el) => ({ sourceId: el.dataset.scanSource || '', name: el.dataset.scanName || '' }));
+      setModalBusy(true, t('正在导入…'));
+      const r = await call('importExternalMcp', { items, injectionMode, ...scopeParams });
       setModalBusy(false);
       if (!r.ok) { showModalError(r.message); return; }
       markCommunityCtaEligible();
