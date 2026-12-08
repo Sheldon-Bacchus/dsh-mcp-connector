@@ -22,6 +22,7 @@ const BASE_PACKAGES = [
   '@deepseek-ai/dsh-storage-domain',
   '@deepseek-ai/cordis',
   '@deepseek-ai/cosmokit',
+  '@deepseek-ai/dsh-tools',
 ];
 
 export function findAppAsar(repoRoot = REPO_ROOT) {

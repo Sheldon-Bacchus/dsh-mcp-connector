@@ -1364,10 +1364,16 @@ test('smoke: batch persist failure rollback preserves idleDormant, snapshot dele
     assert.deepEqual(batchThreeEntry.options.config.args, ['-e', 'orig3']);
     assert.equal(activeTools.has('mcp__batchthree__ping'), false);
 
-    // Verify batchone & batchthree remain idleDormant across includeIdleDormant:false
+    // Verify batchone & batchthree remain idleDormant across includeIdleDormant:false,
+    // AND can subsequently wake cleanly on turn/start without "MCP provision generation changed" (P1-3).
     await ctx.serial('agent/created', {});
     assert.equal(activeTools.has('mcp__batchone__ping'), false);
     assert.equal(activeTools.has('mcp__batchthree__ping'), false);
+    ctx.emit('session/event', sessionOne, { type: 'turn/start', data: { turn: 3 } });
+    ctx.emit('session/event', sessionLive, { type: 'turn/start', data: { turn: 3 } });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(activeTools.has('mcp__batchone__ping'), true, 'rolled-back dormant batchone must wake without generation mismatch');
+    assert.equal(activeTools.has('mcp__batchthree__ping'), true, 'rolled-back dormant batchthree must wake without generation mismatch');
 
     await fork.dispose();
     await ctx.fiber.dispose();
@@ -2545,7 +2551,105 @@ test('smoke: last session exiting BEFORE first-time runtime import finishes stil
  * `tools.register` 是空实现（不校验），所以「单测全绿、宿主 apply 失败」。
  * 这里把真实契约内置成断言，任何新增工具漏声明 output 都会在此用例失败。
  */
-test('smoke: T4 cold/warm tools apply under the real dsh-tools register contract', async (t) => {
+test('smoke: T4 cold/warm tools apply under the real dsh-tools ToolsService.register contract', async (t) => {
+  if (
+    !asarStatus.ok
+    || !existsSync(join(DEFAULT_ASAR_DEPS_ROOT, 'node_modules', '@deepseek-ai', 'cordis', 'package.json'))
+    || !existsSync(join(DEFAULT_ASAR_DEPS_ROOT, 'node_modules', '@deepseek-ai', 'dsh-tools', 'package.json'))
+  ) {
+    t.skip(`app.asar dependencies unavailable: ${asarStatus.reason || 'missing extracted packages'}`);
+    return;
+  }
+
+  const [{ Context }, { ToolsService, validateJsonSchemaValue }, plugin] = await Promise.all([
+    import('@deepseek-ai/cordis'),
+    import('@deepseek-ai/dsh-tools'),
+    import('../lib/index.js'),
+  ]);
+
+  for (const compactManagementTools of [false, true]) {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-mcp-t4-smoke-'));
+    const prevDshHome = process.env.DSH_HOME;
+    process.env.DSH_HOME = tmpDir;
+
+    const ctx = new Context();
+    try {
+      ctx.provide('systemPrompt', {
+        tools: () => () => {},
+        section: () => () => {},
+      });
+      await ctx.plugin(ToolsService);
+      ctx.provide('storageDomain', makeFakeStorageDomain());
+      ctx.provide('loader', {
+        entries: () => [],
+        resolve: () => { throw new Error('no entries'); },
+        create: async () => {},
+        update: async () => {},
+        remove: async () => {},
+        disable: async () => {},
+        enable: async () => {},
+      });
+      ctx.provide('workspaceRegistry', { list: () => [], get: () => null, findByPath: () => null });
+
+      const errors = [];
+      ctx.on('internal/error', (err) => errors.push(err?.stack || err?.message || String(err)));
+      const fork = ctx.plugin(plugin, {
+        catalogUrl: '',
+        persistSecrets: false,
+        openBrowser: false,
+        compactManagementTools,
+        __sessionToolGrantsDisabled: true,
+        __metricsDisabled: true,
+      });
+      await fork;
+
+      assert.deepEqual(errors, [], `unexpected Cordis internal errors (compact=${compactManagementTools}): ${errors.join('; ')}`);
+
+      const defs = ctx.tools.definitions();
+      const registered = new Map(defs.map((def) => [def.name, def]));
+      const expectedCount = compactManagementTools ? 3 : 26;
+      assert.equal(registered.size, expectedCount, `expected ${expectedCount} tools registered for compact=${compactManagementTools}, got ${registered.size}: ${[...registered.keys()].join(', ')}`);
+
+      // T4 能力：唤醒工具与刷新目录动作必须真的通过真实 ToolsService.register 校验。
+      const warm = registered.get('mcp_connector_warm');
+      assert.ok(warm, `mcp_connector_warm must be registered (compact=${compactManagementTools})`);
+      assert.deepEqual(warm.parameters.required, ['connectionKey', 'publicName']);
+      assert.equal(warm.parameters.additionalProperties, false);
+      const sessionTools = registered.get('mcp_connector_session_tools');
+      assert.ok(sessionTools, `mcp_connector_session_tools must be registered (compact=${compactManagementTools})`);
+      assert.ok(sessionTools.parameters.properties.action.enum.includes('refresh-catalog'), 'session tools must expose refresh-catalog');
+
+      // 真实 dsh-tools validateJsonSchemaValue 校验成功与失败输出结构。
+      const readyOut = { ready: true, nextInferenceBoundary: true };
+      validateJsonSchemaValue(warm.output.schema, readyOut);
+      const readyRender = warm.output.render({ publicName: 'mcp__fixture__ping' }, readyOut);
+      assert.match(JSON.stringify(readyRender), /mcp__fixture__ping/);
+
+      const warmResult = await warm.execute({ connectionKey: 'missing', publicName: 'mcp__missing__ping' }, {});
+      assert.equal(warmResult.ok, false);
+      assert.equal(warmResult.code, 'CONNECTION_NOT_FOUND');
+      validateJsonSchemaValue(warm.output.schema, warmResult);
+      const failedRender = warm.output.render({ publicName: 'mcp__missing__ping' }, warmResult);
+      assert.match(JSON.stringify(failedRender), /mcp__missing__ping|连接/);
+
+      const provided = ctx.get?.('mcpConnectorCallLifecycle') ?? ctx.reflect?.get?.('mcpConnectorCallLifecycle') ?? null;
+      assert.ok(provided, 'mcpConnectorCallLifecycle must be provided');
+      assert.equal(typeof provided.beginCall, 'function');
+      assert.equal(typeof provided.endCall, 'function');
+      assert.equal(typeof provided.subscribeLifecycle, 'function');
+      assert.equal(provided.getCallLifecycle('missing').inFlightCalls, 0);
+
+      await fork.dispose();
+      await ctx.fiber.dispose();
+    } finally {
+      if (prevDshHome === undefined) delete process.env.DSH_HOME;
+      else process.env.DSH_HOME = prevDshHome;
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('smoke: P1-3/P1-4/P1-2 snapshot provision rollback, cross-process OAuth journal adoption, and tokenless execute lease', async (t) => {
   if (!asarStatus.ok || !existsSync(join(DEFAULT_ASAR_DEPS_ROOT, 'node_modules', '@deepseek-ai', 'cordis', 'package.json'))) {
     t.skip(`app.asar dependencies unavailable: ${asarStatus.reason || 'missing extracted packages'}`);
     return;
@@ -2556,111 +2660,241 @@ test('smoke: T4 cold/warm tools apply under the real dsh-tools register contract
     import('../lib/index.js'),
   ]);
 
-  // 真实契约：output 必须是对象且 render 是函数；schema 只能落在 dsh-tools 的受支持子集内。
-  const SUPPORTED_KEYWORDS = new Set([
-    'type', 'oneOf', 'properties', 'required', 'additionalProperties', 'items',
-    'enum', 'const', 'description', 'title', 'default', 'examples',
-  ]);
-  function assertSupportedJsonSchema(schema, path = 'schema') {
-    assert.ok(schema && typeof schema === 'object' && !Array.isArray(schema), `${path} must be an object`);
-    for (const key of Object.keys(schema)) {
-      assert.ok(SUPPORTED_KEYWORDS.has(key), `${path} uses unsupported keyword "${key}"`);
-    }
-    if (schema.type === 'object') {
-      for (const [name, child] of Object.entries(schema.properties ?? {})) {
-        assertSupportedJsonSchema(child, `${path}.properties.${name}`);
-      }
-      for (const name of schema.required ?? []) {
-        assert.ok(Object.hasOwn(schema.properties ?? {}, name), `${path}.required names unknown property "${name}"`);
-      }
-    }
-    if (schema.items) assertSupportedJsonSchema(schema.items, `${path}.items`);
-  }
-
-  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-mcp-t4-smoke-'));
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-mcp-t4-regression-'));
   const prevDshHome = process.env.DSH_HOME;
+  const origFetch = globalThis.fetch;
   process.env.DSH_HOME = tmpDir;
 
-  const ctx = new Context();
   try {
-    const registered = new Map();
-    const lifecycleKeys = [];
+    const baseStorage = makeFakeStorageDomain();
+    const seededDomain = await baseStorage.open({
+      tables: {
+        connections: {},
+        grants: {},
+        catalog: {},
+        snapshots: {},
+        governance: {},
+        connection_scopes: {},
+        tool_catalog: {},
+        connection_statistics: {},
+        domain_groups: {},
+        tool_injection_overrides: {},
+      },
+    });
+    const now = Date.now();
+    const grantKey = 'oauth:default:https://issuer.example.test:cid:read';
+    await seededDomain.tables.get('grants').put(grantKey, {
+      key: grantKey,
+      issuer: 'https://issuer.example.test',
+      clientId: 'cid',
+      scope: 'read',
+      account: 'default',
+      accessToken: 'tok-v1',
+      accessTokenExpiresAt: now + 90,
+      refreshToken: 'ref-v1',
+      authorizedResources: ['https://mcp.example.test/mcp'],
+      connectorIds: ['__json__'],
+      updatedAt: now - 5_000,
+    });
+    const dormantOAuthRec = {
+      key: 'conn-journal-oauth',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'journaloauth',
+      serverName: 'journaloauth',
+      transport: 'streamable-http',
+      url: 'https://mcp.example.test/mcp',
+      headers: {},
+      auth: { mode: 'oauth', grantKey },
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const tokenlessRec = {
+      key: 'conn-tokenless',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'tokenless',
+      serverName: 'tokenless',
+      transport: 'stdio',
+      command: 'node',
+      args: ['-e', 'orig'],
+      env: {},
+      cwd: '',
+      headers: {},
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    await seededDomain.tables.get('connections').put(dormantOAuthRec.key, dormantOAuthRec);
+    await seededDomain.tables.get('connections').put(tokenlessRec.key, tokenlessRec);
+    await seededDomain.tables.get('connection_scopes').put('active', {
+      key: 'active',
+      version: 1,
+      revision: 1,
+      updatedAt: 1000,
+      history: [],
+      bindings: [
+        { connectionKey: dormantOAuthRec.key, global: false, projects: ['ws-a'] },
+        { connectionKey: tokenlessRec.key, global: false, projects: ['ws-b'] },
+      ],
+    });
+    await seededDomain.tables.get('snapshots').put('snap-fail-prov', {
+      key: 'snap-fail-prov',
+      createdAt: 500,
+      updatedAt: 500,
+      reason: 'manual',
+      targetKeys: [dormantOAuthRec.key, tokenlessRec.key],
+      records: [
+        { ...dormantOAuthRec, url: 'https://mcp.example.test/v2' },
+        { ...tokenlessRec, args: ['-e', 'fail-prov'] },
+      ],
+      absentKeys: [],
+    });
+
+    const ctx = new Context();
+    const activeTools = new Set();
+    const loaderEntries = new Map();
+    const registeredTools = new Map();
+    const sessionA = { id: 'sess-a', header: { cwd: join(tmpDir, 'proj-a') } };
+    const sessionB = { id: 'sess-b', header: { cwd: join(tmpDir, 'proj-b') } };
+    const agentB = { id: 'agent-b', session: sessionB };
+    const agents = [agentB];
+    let failUpdateServer = null;
+    let disableCalls = 0;
+
     ctx.provide('tools', {
-      definitions: () => [...registered.values()].map((def) => ({ name: def.name })),
+      definitions: () => [...activeTools].map((name) => ({ name })),
       register: (def) => {
-        const output = def?.output;
-        assert.equal(typeof def?.name, 'string', 'tool definition must carry a name');
-        assert.ok(output && typeof output === 'object', `tool "${def?.name}" must declare output { schema, render, presentationMeta? }`);
-        assert.equal(typeof output.render, 'function', `tool "${def?.name}" output.render must be a function`);
-        assertSupportedJsonSchema(output.schema, `tool "${def?.name}" output.schema`);
-        // 注意：真实 dsh-tools 只对 output.schema 强制受支持子集；parameters 仍可用 minItems 等模型侧关键字。
-        registered.set(def.name, def);
-        lifecycleKeys.push(def.name);
-        return () => registered.delete(def.name);
+        if (def?.name) registeredTools.set(def.name, def);
+        return () => {};
       },
       guard: () => () => {},
       restrict: () => () => {},
     });
-    ctx.provide('storageDomain', makeFakeStorageDomain());
+    ctx.provide('storageDomain', baseStorage);
     ctx.provide('loader', {
-      entries: () => [],
-      resolve: () => { throw new Error('no entries'); },
-      create: async () => {},
-      update: async () => {},
-      remove: async () => {},
+      entries: () => [...loaderEntries.values()],
+      resolve: (id) => {
+        const found = loaderEntries.get(id);
+        if (!found) throw new Error(`missing entry ${id}`);
+        return found;
+      },
+      create: async (entry) => {
+        loaderEntries.set(entry.id, { id: entry.id, options: { name: entry.name, config: entry.config, disabled: entry.disabled } });
+        if (!entry.disabled) activeTools.add(`mcp__${entry.config.serverName}__ping`);
+      },
+      update: async (id, patch) => {
+        const cur = loaderEntries.get(id);
+        const cfg = patch.config ?? cur.options.config;
+        const disabled = patch.disabled ?? cur.options.disabled;
+        if (failUpdateServer && cfg.serverName === failUpdateServer && disabled === false) {
+          throw new Error(`simulated provision failure on ${cfg.serverName}`);
+        }
+        loaderEntries.set(id, { id, options: { ...cur.options, config: cfg, disabled } });
+        const toolName = `mcp__${cfg.serverName}__ping`;
+        if (disabled) {
+          disableCalls += 1;
+          activeTools.delete(toolName);
+        } else {
+          activeTools.add(toolName);
+        }
+      },
+      remove: async (id) => {
+        const cur = loaderEntries.get(id);
+        loaderEntries.delete(id);
+        if (cur?.options?.config?.serverName) activeTools.delete(`mcp__${cur.options.config.serverName}__ping`);
+      },
       disable: async () => {},
       enable: async () => {},
     });
-    ctx.provide('workspaceRegistry', { list: () => [], get: () => null, findByPath: () => null });
+    ctx.provide('workspaceRegistry', {
+      list: () => [
+        { id: 'ws-a', path: join(tmpDir, 'proj-a'), sessionIds: [] },
+        { id: 'ws-b', path: join(tmpDir, 'proj-b'), sessionIds: ['agent-b', 'sess-b'] },
+      ],
+      get: (id) => (id === 'ws-a' || id === 'ws-b' ? { id } : null),
+      findByPath: () => null,
+    });
+    ctx.provide('agents', {
+      list: () => agents,
+      get: (id) => agents.find((a) => a.id === id),
+    });
 
-    const errors = [];
-    ctx.on('internal/error', (err) => errors.push(err?.stack || err?.message || String(err)));
+    globalThis.fetch = async (url) => {
+      throw new Error(`unexpected fetch to ${url} when journal adopted cross-process token`);
+    };
+
     const fork = ctx.plugin(plugin, {
       catalogUrl: '',
-      persistSecrets: false,
+      persistSecrets: true,
       openBrowser: false,
+      deferAlwaysUntilWorkspace: true,
+      idleReleaseTtlMs: 45,
+      refreshSkewMs: 30,
       __sessionToolGrantsDisabled: true,
       __metricsDisabled: true,
     });
     await fork;
 
-    assert.deepEqual(errors, [], `unexpected Cordis internal errors: ${errors.join('; ')}`);
-    assert.equal(registered.size, lifecycleKeys.length, 'every registration must satisfy the real contract');
+    // 1. P1-3: snapshot restore fails at provision stage while rolling back dormant journaloauth -> must restore original enabled fingerprint.
+    const snapshotTool = registeredTools.get('mcp_connector_snapshot');
+    assert.ok(snapshotTool);
+    assert.equal(activeTools.has('mcp__journaloauth__ping'), false, 'journaloauth must start dormant (no ws-a session)');
+    failUpdateServer = 'tokenless';
+    const restoreRes = await snapshotTool.execute({ action: 'restore', snapshotId: 'snap-fail-prov' });
+    failUpdateServer = null;
+    assert.equal(restoreRes.ok, false);
+    assert.equal(activeTools.has('mcp__journaloauth__ping'), false);
 
-    // T4 能力：唤醒工具与刷新目录动作必须真的注册成型。
-    const warm = registered.get('mcp_connector_warm');
-    assert.ok(warm, `mcp_connector_warm must be registered, got: ${[...registered.keys()].join(', ')}`);
-    assert.deepEqual(warm.parameters.required, ['connectionKey', 'publicName']);
-    assert.equal(warm.parameters.additionalProperties, false);
-    const sessionTools = registered.get('mcp_connector_session_tools');
-    assert.ok(sessionTools, 'mcp_connector_session_tools must be registered');
-    assert.ok(sessionTools.parameters.properties.action.enum.includes('refresh-catalog'), 'session tools must expose refresh-catalog');
-    assert.ok(registered.size >= 26, `expected >= 26 tools registered, got ${registered.size}`);
+    // 2. P1-4: simulate another DSH process rotating the OAuth grant in the store before scheduled refresh fires.
+    await seededDomain.tables.get('grants').put(grantKey, {
+      key: grantKey,
+      issuer: 'https://issuer.example.test',
+      clientId: 'cid',
+      scope: 'read',
+      account: 'default',
+      accessToken: 'tok-cross-proc',
+      accessTokenExpiresAt: Date.now() + 60_000,
+      refreshToken: 'ref-v2',
+      authorizedResources: ['https://mcp.example.test/mcp'],
+      connectorIds: ['__json__'],
+      updatedAt: Date.now() + 1_000,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 110));
 
-    // 输出渲染器在成功/失败两种结构下都必须可用（warm 返回 { ready } 而非 { message }）。
-    const readyRender = warm.output.render({ publicName: 'mcp__fixture__ping' }, { ready: true, nextInferenceBoundary: true });
-    assert.match(JSON.stringify(readyRender), /mcp__fixture__ping/);
-    const failedRender = warm.output.render({ publicName: 'mcp__fixture__ping' }, { ok: false, code: 'ACTIVATION_REQUIRED', message: '需要授权', detail: { publicName: 'mcp__fixture__ping' } });
-    assert.match(JSON.stringify(failedRender), /需要授权/);
+    // Wake journaloauth in ws-a: must succeed with tok-cross-proc and NOT fail with "MCP provision generation changed".
+    agents.push({ id: 'agent-a', session: sessionA });
+    ctx.emit('session/event', sessionA, { type: 'turn/start', data: { turn: 1 } });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(activeTools.has('mcp__journaloauth__ping'), true, 'journaloauth must wake cleanly after rollback and cross-process OAuth journal adoption');
+    const oauthEntry = [...loaderEntries.values()].find((e) => e.options?.config?.serverName === 'journaloauth');
+    assert.equal(oauthEntry?.options?.config?.headers?.Authorization, 'Bearer tok-cross-proc');
 
-    // 未授权的目标必须以冷失败返回，而不是抛出（证明 api.warm 已接到真实实现）。
-    const warmResult = await warm.execute({ connectionKey: 'missing', publicName: 'mcp__missing__ping' }, {});
-    assert.equal(warmResult.ok, false);
-    assert.equal(typeof warmResult.code, 'string');
-    assert.equal(warmResult.code, 'CONNECTION_NOT_FOUND');
-
-    // T4 调用生命周期服务必须真的提供给宿主。
-    const provided = ctx.get?.('mcpConnectorCallLifecycle') ?? ctx.reflect?.get?.('mcpConnectorCallLifecycle') ?? null;
-    if (provided) {
-      assert.equal(typeof provided.beginCall, 'function');
-      assert.equal(typeof provided.endCall, 'function');
-      assert.equal(typeof provided.subscribeLifecycle, 'function');
-      assert.equal(provided.getCallLifecycle('missing').inFlightCalls, 0);
-    }
+    // 3. P1-2: tokenless tools/execute call must suspend TTL, keep connection alive while running, and settle via noteCallSettled.
+    // Re-wake tokenless in ws-b first (its 45ms TTL elapsed during step 2's 110ms wait).
+    ctx.emit('session/event', sessionB, { type: 'turn/start', data: { turn: 1 } });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(activeTools.has('mcp__tokenless__ping'), true);
+    const disableBeforeCall = disableCalls;
+    let releaseCall;
+    const callPromise = ctx.serial('tools/execute', { name: 'mcp__tokenless__ping' }, () => new Promise((resolve) => {
+      releaseCall = () => resolve({ ok: true });
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(activeTools.has('mcp__tokenless__ping'), true, 'tokenless active lease must suspend/block idle-ttl release while running');
+    assert.equal(disableCalls, disableBeforeCall);
+    releaseCall();
+    await callPromise;
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(activeTools.has('mcp__tokenless__ping'), false, 'after tokenless call ends, noteCallSettled must resume TTL and reclaim');
 
     await fork.dispose();
     await ctx.fiber.dispose();
   } finally {
+    globalThis.fetch = origFetch;
     if (prevDshHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = prevDshHome;
     rmSync(tmpDir, { recursive: true, force: true });

@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
+import { createServer } from 'node:http';
 import { createSessionToolInjectionController } from '../lib/session-injection.js';
 import { createLazySpawnController } from '../lib/lazy-spawn.js';
 import { createToolCatalogRecord, toolCatalogCacheView } from '../lib/tool-catalog-cache.js';
 import { createColdTargetGate } from '../lib/cold-warm.js';
+import { listMcpTools } from '../lib/mcp-http.js';
+import { probeStdioInitialization } from '../lib/mcp-validation.js';
 import { registerTools } from '../lib/tools.js';
 
 const target = { connectionKey: 'fixture', publicName: 'mcp__fixture__read' };
@@ -222,4 +225,165 @@ test('cold preview reads cache only, reports truncation and does not revive expi
     toolsChanged();
     assert.equal(injection.status(agent).activeCount, 0);
   } finally { injection.dispose(); }
+});
+
+test('P1-1: cancelled targetFlight flushes pendingProvisionReleases and disables abandoned mount', async () => {
+  const record = { key: 'k-warm-cancel', serverName: 'warmcancel', enabled: true, injectionMode: 'session' };
+  const definitions = new Map();
+  let disableCount = 0;
+  const provEntered = Promise.withResolvers();
+  const provRelease = Promise.withResolvers();
+  const controller = createLazySpawnController({ tools: { definitions: () => [...definitions.values()] } }, {
+    pollIntervalMs: 5,
+    getRecord: (key) => (key === record.key ? record : null),
+    provision: (rec, opts) => controller.runConnectionTransition(rec.key, async () => {
+      controller.noteProvision(rec.key);
+      opts.capturePrevious?.(controller.provisionEpoch(rec.key));
+      provEntered.resolve();
+      await provRelease.promise;
+      definitions.set(target.publicName.replace('fixture', 'warmcancel'), { name: 'mcp__warmcancel__read' });
+    }),
+    disable: async () => {
+      disableCount += 1;
+      definitions.clear();
+    },
+  });
+  try {
+    await controller.ensureDormantAtStartup(record);
+    assert.equal(controller.isDormant(record), true);
+    disableCount = 0;
+
+    const abort = new AbortController();
+    const wakePromise = controller.ensureProvisioned(record, {
+      targetPublicName: 'mcp__warmcancel__read',
+      timeoutMs: 200,
+      generation: controller.configEpoch(record.key),
+      check: () => ({ ok: true, record }),
+      signal: abort.signal,
+    });
+    await provEntered.promise;
+    assert.equal(controller.isProvisioning(record), true);
+
+    const releaseRes = await controller.releaseIfIdle(record, {
+      immediate: true,
+      reason: 'disposed',
+      deferIfProvisioning: true,
+    });
+    assert.deepEqual(releaseRes, { released: false, reason: 'inflight' });
+
+    abort.abort();
+    const wakeOutcome = await wakePromise;
+    assert.equal(wakeOutcome.code, 'PROVISION_FAILED');
+
+    provRelease.resolve();
+    await delay(20);
+    assert.equal(controller.isProvisioning(record), false);
+    assert.equal(disableCount, 1, 'cancelled targetFlight must flush deferred disable');
+    assert.equal(controller.isDormant(record), true);
+  } finally {
+    provRelease.resolve();
+    controller.dispose();
+  }
+});
+
+test('P1-2: active call lease blocks runConnectionTransition and releaseIfIdle until endCall', async () => {
+  const record = { key: 'k-lease-guard', serverName: 'leaseguard', enabled: true, injectionMode: 'always' };
+  const events = [];
+  const controller = createLazySpawnController({ tools: { definitions: () => [] } }, {
+    getRecord: (key) => (key === record.key ? record : null),
+    getInFlightCount: () => 0,
+    isGovernedByScope: () => true,
+    isEligibleAtStartup: () => false,
+    disable: async () => { events.push('disable'); },
+  });
+  try {
+    const lease = controller.beginCall(record.key, controller.getCallLifecycle(record.key));
+    assert.ok(lease, 'must acquire call lease');
+
+    let transitionRan = false;
+    const transitionPromise = controller.runConnectionTransition(record.key, () => {
+      transitionRan = true;
+      events.push('transition');
+    });
+    const relRes = await controller.releaseIfIdle(record, { immediate: true, reason: 'disposed' });
+    assert.equal(relRes.released, false);
+    assert.equal(relRes.reason, 'inflight');
+    assert.equal(relRes.inFlight, 1, 'readInFlight must see active lease even when metrics count is 0');
+
+    await delay(15);
+    assert.equal(transitionRan, false, 'runConnectionTransition must wait for active call lease');
+    assert.deepEqual(events, []);
+
+    assert.equal(controller.endCall(lease, 'completed'), true);
+    await transitionPromise;
+    assert.equal(transitionRan, true);
+    const settled = await controller.notifyCallSettled(record);
+    assert.equal(settled.released, true);
+    assert.deepEqual(events, ['transition', 'disable']);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test('P2-2: listMcpTools and probeStdioInitialization reject invalid non-string pagination cursors uniformly', async () => {
+  for (const badCursor of [false, 0, 123, {}]) {
+    const server = createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        const msg = JSON.parse(body || '{}');
+        if (msg.method === 'initialize') {
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } } }));
+          return;
+        }
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { tools: [{ name: 'partial_tool' }], nextCursor: badCursor },
+        }));
+      });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    try {
+      await assert.rejects(
+        listMcpTools({
+          key: 'http-bad-cursor',
+          serverName: 'badhttp',
+          transport: 'streamable-http',
+          url: `http://127.0.0.1:${addr.port}/mcp`,
+        }, { timeoutMs: 2000, retryCount: 0 }),
+        /非法分页游标/,
+      );
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+
+    const script = [
+      'let buf = "";',
+      'process.stdin.on("data", (d) => {',
+      '  buf += d.toString("utf8");',
+      '  while (true) {',
+      '    const idx = buf.indexOf("\\n");',
+      '    if (idx === -1) break;',
+      '    const line = buf.slice(0, idx).trim();',
+      '    buf = buf.slice(idx + 1);',
+      '    if (!line) continue;',
+      '    const msg = JSON.parse(line);',
+      '    if (msg.method === "initialize") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } }) + "\\n");',
+      `    if (msg.method === "tools/list") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "partial_tool" }], nextCursor: ${JSON.stringify(badCursor)} } }) + "\\n");`,
+      '  }',
+      '});',
+    ].join('');
+    const stdioRes = await probeStdioInitialization({
+      key: 'stdio-bad-cursor',
+      serverName: 'badstdio',
+      transport: 'stdio',
+      command: process.execPath,
+      args: ['-e', script],
+    }, { timeoutMs: 3000 });
+    assert.equal(stdioRes.ok, false, `stdio probe must reject nextCursor=${JSON.stringify(badCursor)}`);
+    assert.equal(stdioRes.kind, 'tool-list');
+  }
 });
