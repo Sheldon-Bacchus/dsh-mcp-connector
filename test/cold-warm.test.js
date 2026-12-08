@@ -643,3 +643,131 @@ test('P1: beginActivationHold blocks premature immediate release until last conc
     controller.dispose();
   }
 });
+
+test('P1: shared targetFlight succeeds for later caller B after earlier caller A times out', async () => {
+  const record = { key: 'k-shared-deadline', serverName: 'shareddeadline', enabled: true, injectionMode: 'session' };
+  const defs = new Map();
+  let provisionCount = 0;
+  let disableCount = 0;
+  const loaderEntered = Promise.withResolvers();
+  const loaderRelease = Promise.withResolvers();
+  const controller = createLazySpawnController({ tools: { definitions: () => [...defs.values()] } }, {
+    pollIntervalMs: 5,
+    getRecord: (key) => (key === record.key ? record : null),
+    provision: (rec, opts) => controller.runConnectionTransition(rec.key, async () => {
+      provisionCount += 1;
+      controller.noteProvision(rec.key);
+      opts.capturePrevious?.(controller.provisionEpoch(rec.key));
+      loaderEntered.resolve();
+      await loaderRelease.promise;
+      defs.set('mcp__shareddeadline__a', { name: 'mcp__shareddeadline__a' });
+      defs.set('mcp__shareddeadline__b', { name: 'mcp__shareddeadline__b' });
+    }),
+    disable: async () => {
+      disableCount += 1;
+      defs.clear();
+    },
+  });
+  try {
+    await controller.ensureDormantAtStartup(record);
+    disableCount = 0;
+    const gen = controller.configEpoch(record.key);
+
+    const wakeA = controller.ensureProvisioned(record, {
+      targetPublicName: 'mcp__shareddeadline__a',
+      timeoutMs: 80,
+      generation: gen,
+      check: () => ({ ok: true, record }),
+    });
+    await loaderEntered.promise;
+    await delay(30);
+
+    const wakeB = controller.ensureProvisioned(record, {
+      targetPublicName: 'mcp__shareddeadline__b',
+      timeoutMs: 200,
+      generation: gen,
+      check: () => ({ ok: true, record }),
+    });
+
+    const resA = await wakeA;
+    assert.equal(resA.code, 'PROVISION_TIMEOUT');
+
+    loaderRelease.resolve();
+    const resB = await wakeB;
+    assert.equal(resB.ok, true, `caller B within its own deadline must succeed, got ${resB.code ?? 'error'}`);
+    assert.equal(resB.recheck().ok, true);
+    assert.equal(provisionCount, 1);
+    assert.equal(disableCount, 0);
+    assert.equal(controller.isDormant(record), false);
+  } finally {
+    loaderRelease.resolve();
+    controller.dispose();
+  }
+});
+
+test('P1: still-valid caller B re-provisions with remaining budget when shared loader times out on caller A budget', async () => {
+  const record = { key: 'k-shared-retry', serverName: 'sharedretry', enabled: true, injectionMode: 'session' };
+  const defs = new Map();
+  const startupTimeouts = [];
+  let provisionCount = 0;
+  let disableCount = 0;
+  const firstEntered = Promise.withResolvers();
+  const firstRelease = Promise.withResolvers();
+  const controller = createLazySpawnController({ tools: { definitions: () => [...defs.values()] } }, {
+    pollIntervalMs: 5,
+    getRecord: (key) => (key === record.key ? record : null),
+    provision: (rec, opts) => controller.runConnectionTransition(rec.key, async () => {
+      provisionCount += 1;
+      startupTimeouts.push(opts.startupRequestTimeoutMs);
+      controller.noteProvision(rec.key);
+      opts.capturePrevious?.(controller.provisionEpoch(rec.key));
+      if (provisionCount === 1) {
+        firstEntered.resolve();
+        await firstRelease.promise;
+        throw Object.assign(new Error('first loader timed out under caller A budget'), { code: 'ETIMEDOUT' });
+      }
+      defs.set('mcp__sharedretry__b', { name: 'mcp__sharedretry__b' });
+    }),
+    disable: async () => {
+      disableCount += 1;
+      defs.clear();
+    },
+  });
+  try {
+    await controller.ensureDormantAtStartup(record);
+    disableCount = 0;
+    const gen = controller.configEpoch(record.key);
+
+    const wakeA = controller.ensureProvisioned(record, {
+      targetPublicName: 'mcp__sharedretry__a',
+      timeoutMs: 60,
+      generation: gen,
+      check: () => ({ ok: true, record }),
+    });
+    await firstEntered.promise;
+    await delay(20);
+
+    const wakeB = controller.ensureProvisioned(record, {
+      targetPublicName: 'mcp__sharedretry__b',
+      timeoutMs: 260,
+      generation: gen,
+      check: () => ({ ok: true, record }),
+    });
+
+    const resA = await wakeA;
+    assert.equal(resA.code, 'PROVISION_TIMEOUT');
+
+    firstRelease.resolve();
+    const resB = await wakeB;
+    assert.equal(resB.ok, true, `caller B must re-provision and succeed, got ${resB.code ?? 'error'}`);
+    assert.equal(resB.recheck().ok, true);
+    assert.equal(provisionCount, 2);
+    assert.equal(startupTimeouts.length, 2);
+    assert.ok(startupTimeouts[1] >= 100);
+    assert.equal(disableCount, 0);
+    assert.equal(controller.isDormant(record), false);
+  } finally {
+    firstRelease.resolve();
+    controller.dispose();
+  }
+});

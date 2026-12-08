@@ -2927,7 +2927,32 @@ test('smoke: P1-4 cross-process disk GrantJournal adoption updates configFingerp
       guard: () => () => {},
       restrict: () => () => {},
     });
-    ctx.provide('storageDomain', baseStorage);
+    const grantWritesDuringAdoption = [];
+    let trackGrantWrites = false;
+    const trackedStorageDomain = {
+      async open(schema) {
+        const opened = await baseStorage.open(schema);
+        const grantsTable = opened.tables.get('grants');
+        if (grantsTable) {
+          const origPut = grantsTable.put.bind(grantsTable);
+          const origDelete = grantsTable.delete.bind(grantsTable);
+          grantsTable.put = async (key, value) => {
+            if (trackGrantWrites && key === grantKey) {
+              grantWritesDuringAdoption.push({ op: 'put', key });
+            }
+            return origPut(key, value);
+          };
+          grantsTable.delete = async (key) => {
+            if (trackGrantWrites && key === grantKey) {
+              grantWritesDuringAdoption.push({ op: 'delete', key });
+            }
+            return origDelete(key);
+          };
+        }
+        return opened;
+      },
+    };
+    ctx.provide('storageDomain', trackedStorageDomain);
     ctx.provide('loader', {
       entries: () => [...loaderEntries.values()],
       resolve: (id) => {
@@ -2984,6 +3009,9 @@ test('smoke: P1-4 cross-process disk GrantJournal adoption updates configFingerp
     await fork;
     assert.equal(activeTools.has('mcp__journaloauth__ping'), false, 'journaloauth must start dormant');
 
+    const originalGrantRow = structuredClone(await seededDomain.tables.get('grants').get(grantKey));
+    assert.equal(originalGrantRow?.accessToken, 'tok-v1');
+    trackGrantWrites = true;
     const externalJournal = new GrantJournal({ rootDir: journalDir });
     await externalJournal.put({
       key: grantKey,
@@ -2998,8 +3026,6 @@ test('smoke: P1-4 cross-process disk GrantJournal adoption updates configFingerp
       connectorIds: ['__json__'],
       updatedAt: Date.now() + 1_000,
     });
-    const originalGrantRow = structuredClone(await seededDomain.tables.get('grants').get(grantKey));
-    assert.equal(originalGrantRow?.accessToken, 'tok-v1');
     await new Promise((resolve) => setTimeout(resolve, 200));
 
     agents.push({ id: 'agent-a', session: sessionA });
@@ -3010,6 +3036,7 @@ test('smoke: P1-4 cross-process disk GrantJournal adoption updates configFingerp
     assert.equal(oauthEntry?.options?.config?.headers?.Authorization, 'Bearer tok-cross-proc');
     const grantRowAfterAdoption = await seededDomain.tables.get('grants').get(grantKey);
     assert.deepEqual(grantRowAfterAdoption, originalGrantRow, 'adopting cross-process GrantJournal token must not rewrite persisted grants table row');
+    assert.deepEqual(grantWritesDuringAdoption, [], 'adopting cross-process GrantJournal token must make zero put/delete calls on target grant row');
 
     await fork.dispose();
     await ctx.fiber.dispose();
