@@ -585,3 +585,61 @@ test('P2-1: provision clears stale startupTimeoutMs when updating existing entry
   assert.equal(updates.length, 1);
   assert.equal('startupTimeoutMs' in updates[0], false, 'subsequent provision without startupTimeoutMs must clear inherited value');
 });
+
+test('P1: beginActivationHold blocks premature immediate release until last concurrent hold settles', async () => {
+  const record = { key: 'k-act-hold', serverName: 'acthold', enabled: true, injectionMode: 'session' };
+  const defs = new Map();
+  let disableCount = 0;
+  const controller = createLazySpawnController({ tools: { definitions: () => [...defs.values()] } }, {
+    pollIntervalMs: 5,
+    getRecord: (key) => (key === record.key ? record : null),
+    provision: (rec, opts) => controller.runConnectionTransition(rec.key, async () => {
+      controller.noteProvision(rec.key);
+      opts.capturePrevious?.(controller.provisionEpoch(rec.key));
+      defs.set('mcp__acthold__ping', { name: 'mcp__acthold__ping' });
+    }),
+    disable: async () => {
+      disableCount += 1;
+      defs.clear();
+    },
+  });
+  try {
+    await controller.ensureDormantAtStartup(record);
+    disableCount = 0;
+
+    const releaseA = controller.beginActivationHold(record);
+    const releaseB = controller.beginActivationHold(record);
+    const wake = await controller.ensureProvisioned(record, {
+      targetPublicName: 'mcp__acthold__ping',
+      timeoutMs: 100,
+      generation: controller.configEpoch(record.key),
+      check: () => ({ ok: true, record }),
+    });
+    assert.equal(wake.ok, true);
+
+    releaseA();
+    releaseA(); // idempotent double-release must not drop hold B
+    const whileBHeld = await controller.releaseIfIdle(record, {
+      immediate: true,
+      reason: 'activate-aborted',
+      verifyEligibility: true,
+      deferIfProvisioning: true,
+    });
+    assert.equal(whileBHeld.released, false);
+    assert.equal(whileBHeld.refCount, 1);
+    assert.equal(disableCount, 0);
+
+    releaseB();
+    const afterAllReleased = await controller.releaseIfIdle(record, {
+      immediate: true,
+      reason: 'activate-aborted',
+      verifyEligibility: true,
+      deferIfProvisioning: true,
+    });
+    assert.equal(afterAllReleased.released, true);
+    assert.equal(disableCount, 1);
+    assert.equal(controller.isDormant(record), true);
+  } finally {
+    controller.dispose();
+  }
+});

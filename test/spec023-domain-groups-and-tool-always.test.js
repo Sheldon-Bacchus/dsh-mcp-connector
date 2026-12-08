@@ -1170,3 +1170,108 @@ test('T4: partial multi-target activate failure reclaims unverified dormant sess
     assert.equal(h.toolSchemas.size, 0);
   } finally { h.dispose(); }
 });
+
+test('T4: failed activate batch does not disable shared connection before concurrent activate batch commits or aborts', async () => {
+  const connectionKey = 'overlap-cold';
+  const earlyToolName = 'mcp__overlap-srv__early';
+  const missingToolName = 'mcp__overlap-srv__missing';
+  const lateToolName = 'mcp__overlap-srv__late';
+  const record = {
+    key: connectionKey, connectorId: '__json__', kind: 'json', name: 'Overlap', serverName: 'overlap-srv',
+    transport: 'stdio', command: 'node', args: ['fixture'], enabled: true, injectionMode: 'session',
+    createdAt: 1, updatedAt: 1,
+  };
+  const storageDomain = createInMemoryStorageDomain([record], {
+    connection_scopes: [['active', { key: 'active', version: 1, revision: 1, updatedAt: 1,
+      bindings: [{ connectionKey, global: false, projects: ['ws_a'] }], history: [] }]],
+  });
+  let disables = 0;
+  let hostDefs = null;
+  const h = createFullHarness({
+    storageDomain,
+    requestTimeoutMs: 350,
+    onProvision(_id, _config, definitions) {
+      hostDefs = definitions;
+      definitions.set(earlyToolName, { name: earlyToolName, execute() {} });
+    },
+    onDisable(_id, _config, definitions) {
+      disables += 1;
+      definitions.clear();
+    },
+    probeStdio: async () => ({
+      ok: true,
+      initialized: true,
+      tools: [
+        { name: 'early', inputSchema: { type: 'object' } },
+        { name: 'missing', inputSchema: { type: 'object' } },
+        { name: 'late', inputSchema: { type: 'object' } },
+      ],
+      toolCount: 3,
+    }),
+  });
+  await h.start();
+  try {
+    const session = h.modelTools.get('mcp_connector_session_tools');
+    const refreshed = await session.execute({
+      action: 'refresh-catalog',
+      connectionKey,
+    }, { agent: h.agentA });
+    assert.equal(refreshed.ok, true);
+    const disablesBefore = disables;
+
+    // 批次 A：[early, missing] 先发起激活（350ms 后因 missing 超时）；
+    // 140ms 后批次 B：[late] 发起并发激活（截止约 490ms）；A 超时后立即发布 late，B 下一次轮询命中并提交。
+    const batchA = session.execute({
+      action: 'activate',
+      connectionKey,
+      publicNames: [earlyToolName, missingToolName],
+      confirmed: true,
+      expectedRevision: 0,
+    }, { agent: h.agentA });
+
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    const batchB = session.execute({
+      action: 'activate',
+      connectionKey,
+      publicNames: [lateToolName],
+      confirmed: true,
+      expectedRevision: 0,
+    }, { agent: h.agentA });
+
+    const resA = await batchA;
+    assert.equal(resA.ok, false);
+    assert.equal(resA.code, 'PROVISION_TIMEOUT');
+    assert.equal(disables, disablesBefore, 'failed batch A must not disable while batch B holds activation transaction');
+
+    hostDefs.set(lateToolName, { name: lateToolName, execute() {} });
+    const resB = await batchB;
+    assert.equal(resB.ok, true, `concurrent batch B must succeed instead of GENERATION_CHANGED: ${JSON.stringify(resB)}`);
+    assert.equal(disables, disablesBefore, 'shared connection must remain active until batch B commits');
+    assert.equal(h.toolSchemas.has(lateToolName), true);
+    assert.equal(h.canCallTool(h.agentA, lateToolName).allowed, true);
+    assert.equal(h.canCallTool(h.agentA, earlyToolName).allowed, false);
+
+    // 退场后通过立即失败（已取消）的激活验证无泄漏 hold：能立即回收。
+    const deact = await session.execute({
+      action: 'deactivate',
+      connectionKey,
+      publicNames: [lateToolName],
+      expectedRevision: resB.detail.revision,
+    }, { agent: h.agentA });
+    assert.equal(deact.ok, true);
+    assert.equal((await session.execute({ action: 'status' }, { agent: h.agentA })).detail.activeCount, 0);
+
+    const aborted = new AbortController();
+    aborted.abort();
+    const abortCheck = await session.execute({
+      action: 'activate',
+      connectionKey,
+      publicNames: [missingToolName],
+      confirmed: true,
+      expectedRevision: deact.detail.revision,
+    }, { agent: h.agentA, signal: aborted.signal });
+    assert.equal(abortCheck.ok, false);
+    assert.ok(disables > disablesBefore, 'reclaiming after B deactivates must succeed with no leaked activation hold');
+    assert.equal(h.toolSchemas.size, 0);
+  } finally { h.dispose(); }
+});

@@ -2998,7 +2998,8 @@ test('smoke: P1-4 cross-process disk GrantJournal adoption updates configFingerp
       connectorIds: ['__json__'],
       updatedAt: Date.now() + 1_000,
     });
-    assert.equal((await seededDomain.tables.get('grants').get(grantKey))?.accessToken, 'tok-v1');
+    const originalGrantRow = structuredClone(await seededDomain.tables.get('grants').get(grantKey));
+    assert.equal(originalGrantRow?.accessToken, 'tok-v1');
     await new Promise((resolve) => setTimeout(resolve, 200));
 
     agents.push({ id: 'agent-a', session: sessionA });
@@ -3007,6 +3008,8 @@ test('smoke: P1-4 cross-process disk GrantJournal adoption updates configFingerp
     assert.equal(activeTools.has('mcp__journaloauth__ping'), true, 'journaloauth must wake cleanly after disk GrantJournal adoption');
     const oauthEntry = [...loaderEntries.values()].find((e) => e.options?.config?.serverName === 'journaloauth');
     assert.equal(oauthEntry?.options?.config?.headers?.Authorization, 'Bearer tok-cross-proc');
+    const grantRowAfterAdoption = await seededDomain.tables.get('grants').get(grantKey);
+    assert.deepEqual(grantRowAfterAdoption, originalGrantRow, 'adopting cross-process GrantJournal token must not rewrite persisted grants table row');
 
     await fork.dispose();
     await ctx.fiber.dispose();
