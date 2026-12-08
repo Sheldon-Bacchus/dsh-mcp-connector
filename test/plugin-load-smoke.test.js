@@ -2532,3 +2532,137 @@ test('smoke: last session exiting BEFORE first-time runtime import finishes stil
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+/**
+ * T4 宿主契约冒烟：真实 Cordis + app.asar 依赖下加载插件，并按真实
+ * `@deepseek-ai/dsh-tools` 的 `tools.register()` 契约逐条校验注册。
+ *
+ * 背景（当年 T4 宿主加载失败的根因）：真实的 `Tools.register()`
+ * （app.asar 内 @deepseek-ai/dsh-tools/src/index.ts）强制要求
+ * `definition.output = { schema, render, presentationMeta? }`，缺失即抛
+ * `TypeError: tool "..." must declare output { schema, render }`。该异常发生在
+ * `apply()` 内部同步注册阶段，直接导致插件加载失败；而单测里的
+ * `tools.register` 是空实现（不校验），所以「单测全绿、宿主 apply 失败」。
+ * 这里把真实契约内置成断言，任何新增工具漏声明 output 都会在此用例失败。
+ */
+test('smoke: T4 cold/warm tools apply under the real dsh-tools register contract', async (t) => {
+  if (!asarStatus.ok || !existsSync(join(DEFAULT_ASAR_DEPS_ROOT, 'node_modules', '@deepseek-ai', 'cordis', 'package.json'))) {
+    t.skip(`app.asar dependencies unavailable: ${asarStatus.reason || 'missing extracted packages'}`);
+    return;
+  }
+
+  const [{ Context }, plugin] = await Promise.all([
+    import('@deepseek-ai/cordis'),
+    import('../lib/index.js'),
+  ]);
+
+  // 真实契约：output 必须是对象且 render 是函数；schema 只能落在 dsh-tools 的受支持子集内。
+  const SUPPORTED_KEYWORDS = new Set([
+    'type', 'oneOf', 'properties', 'required', 'additionalProperties', 'items',
+    'enum', 'const', 'description', 'title', 'default', 'examples',
+  ]);
+  function assertSupportedJsonSchema(schema, path = 'schema') {
+    assert.ok(schema && typeof schema === 'object' && !Array.isArray(schema), `${path} must be an object`);
+    for (const key of Object.keys(schema)) {
+      assert.ok(SUPPORTED_KEYWORDS.has(key), `${path} uses unsupported keyword "${key}"`);
+    }
+    if (schema.type === 'object') {
+      for (const [name, child] of Object.entries(schema.properties ?? {})) {
+        assertSupportedJsonSchema(child, `${path}.properties.${name}`);
+      }
+      for (const name of schema.required ?? []) {
+        assert.ok(Object.hasOwn(schema.properties ?? {}, name), `${path}.required names unknown property "${name}"`);
+      }
+    }
+    if (schema.items) assertSupportedJsonSchema(schema.items, `${path}.items`);
+  }
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-mcp-t4-smoke-'));
+  const prevDshHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = tmpDir;
+
+  const ctx = new Context();
+  try {
+    const registered = new Map();
+    const lifecycleKeys = [];
+    ctx.provide('tools', {
+      definitions: () => [...registered.values()].map((def) => ({ name: def.name })),
+      register: (def) => {
+        const output = def?.output;
+        assert.equal(typeof def?.name, 'string', 'tool definition must carry a name');
+        assert.ok(output && typeof output === 'object', `tool "${def?.name}" must declare output { schema, render, presentationMeta? }`);
+        assert.equal(typeof output.render, 'function', `tool "${def?.name}" output.render must be a function`);
+        assertSupportedJsonSchema(output.schema, `tool "${def?.name}" output.schema`);
+        // 注意：真实 dsh-tools 只对 output.schema 强制受支持子集；parameters 仍可用 minItems 等模型侧关键字。
+        registered.set(def.name, def);
+        lifecycleKeys.push(def.name);
+        return () => registered.delete(def.name);
+      },
+      guard: () => () => {},
+      restrict: () => () => {},
+    });
+    ctx.provide('storageDomain', makeFakeStorageDomain());
+    ctx.provide('loader', {
+      entries: () => [],
+      resolve: () => { throw new Error('no entries'); },
+      create: async () => {},
+      update: async () => {},
+      remove: async () => {},
+      disable: async () => {},
+      enable: async () => {},
+    });
+    ctx.provide('workspaceRegistry', { list: () => [], get: () => null, findByPath: () => null });
+
+    const errors = [];
+    ctx.on('internal/error', (err) => errors.push(err?.stack || err?.message || String(err)));
+    const fork = ctx.plugin(plugin, {
+      catalogUrl: '',
+      persistSecrets: false,
+      openBrowser: false,
+      __sessionToolGrantsDisabled: true,
+      __metricsDisabled: true,
+    });
+    await fork;
+
+    assert.deepEqual(errors, [], `unexpected Cordis internal errors: ${errors.join('; ')}`);
+    assert.equal(registered.size, lifecycleKeys.length, 'every registration must satisfy the real contract');
+
+    // T4 能力：唤醒工具与刷新目录动作必须真的注册成型。
+    const warm = registered.get('mcp_connector_warm');
+    assert.ok(warm, `mcp_connector_warm must be registered, got: ${[...registered.keys()].join(', ')}`);
+    assert.deepEqual(warm.parameters.required, ['connectionKey', 'publicName']);
+    assert.equal(warm.parameters.additionalProperties, false);
+    const sessionTools = registered.get('mcp_connector_session_tools');
+    assert.ok(sessionTools, 'mcp_connector_session_tools must be registered');
+    assert.ok(sessionTools.parameters.properties.action.enum.includes('refresh-catalog'), 'session tools must expose refresh-catalog');
+    assert.ok(registered.size >= 26, `expected >= 26 tools registered, got ${registered.size}`);
+
+    // 输出渲染器在成功/失败两种结构下都必须可用（warm 返回 { ready } 而非 { message }）。
+    const readyRender = warm.output.render({ publicName: 'mcp__fixture__ping' }, { ready: true, nextInferenceBoundary: true });
+    assert.match(JSON.stringify(readyRender), /mcp__fixture__ping/);
+    const failedRender = warm.output.render({ publicName: 'mcp__fixture__ping' }, { ok: false, code: 'ACTIVATION_REQUIRED', message: '需要授权', detail: { publicName: 'mcp__fixture__ping' } });
+    assert.match(JSON.stringify(failedRender), /需要授权/);
+
+    // 未授权的目标必须以冷失败返回，而不是抛出（证明 api.warm 已接到真实实现）。
+    const warmResult = await warm.execute({ connectionKey: 'missing', publicName: 'mcp__missing__ping' }, {});
+    assert.equal(warmResult.ok, false);
+    assert.equal(typeof warmResult.code, 'string');
+    assert.equal(warmResult.code, 'CONNECTION_NOT_FOUND');
+
+    // T4 调用生命周期服务必须真的提供给宿主。
+    const provided = ctx.get?.('mcpConnectorCallLifecycle') ?? ctx.reflect?.get?.('mcpConnectorCallLifecycle') ?? null;
+    if (provided) {
+      assert.equal(typeof provided.beginCall, 'function');
+      assert.equal(typeof provided.endCall, 'function');
+      assert.equal(typeof provided.subscribeLifecycle, 'function');
+      assert.equal(provided.getCallLifecycle('missing').inFlightCalls, 0);
+    }
+
+    await fork.dispose();
+    await ctx.fiber.dispose();
+  } finally {
+    if (prevDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevDshHome;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

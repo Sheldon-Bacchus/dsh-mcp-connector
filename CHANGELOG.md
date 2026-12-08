@@ -1,5 +1,12 @@
 # Changelog
 
+## 未发布
+
+- 新增冷热唤醒能力：`mcp_connector_warm` 可按精确工具唤醒休眠/冷启动连接，`mcp_connector_session_tools` 新增 `refresh-catalog` 动作刷新独立探测目录（probe-listed）；预览与工具检索会显示 `lastVerifiedAt` / `toolsListHash` / 缓存是否陈旧。
+- 修复冷热能力在真实宿主加载失败的问题：`mcp_connector_warm` 未声明 `output { schema, render }`，真实 `tools.register()` 会在 `apply()` 期抛 `TypeError`，导致插件整体加载失败（单测因为 `register` 是空实现而全绿）。
+- 冷启动供给按精确目标工具收敛：新增调用生命周期租约（`mcpConnectorCallLifecycle`），在途工具调用期间不再被停用/重配截断；stdio 探测支持分页 `tools/list` 与取消信号。
+- 补充真实 Cordis + `app.asar` 依赖的插件加载冒烟用例，按真实 `dsh-tools` 注册契约逐条校验全部工具的 `output` 契约。
+
 ## 0.2.124 - 2026-11-29
 
 - 更新 npm 累计下载趋势图，数据截止 2026-11-28 UTC，累计下载 111,527 次。

@@ -520,6 +520,7 @@ test('automatic invalidation on scope narrowing, connection disable, tool disapp
     await h.sessionToolGrants.grant(s1, { connectionKey: 'conn-qcc', publicName: 'mcp__qcc__search' });
     h.toolNames.splice(h.toolNames.indexOf('mcp__qcc__search'), 1);
     h.emit('tools/change', {});
+    assert.equal(h.sessionToolGrants.isGranted(s1, 'mcp__qcc__search', { forProvision: true }), false);
     assert.equal(h.canCallTool(s1, 'mcp__qcc__search').allowed, false);
     assert.equal((await h.sessionToolGrants.getSessionGrants(s1)).activeCount, 0);
 
@@ -955,6 +956,8 @@ test('P0-1: idle release and reconcile keep persisted grants while the session c
     assert.equal(pending.activeCount, 1);
     assert.equal(pending.grants[0].restoreStatus, 'pending');
     assert.equal(pending.grants[0].pendingReason, 'CONNECTION_DORMANT');
+    assert.equal(h.sessionToolGrants.isGranted(s1, 'mcp__qcc__search', { forProvision: true }), true);
+    assert.equal(h.sessionToolGrants.isGranted(s1, 'mcp__qcc__search'), false);
     assert.equal(pending.restoreStatus, 'pending');
     assert.equal(h.sessionToolGrants.hasPersistedGrantsForConnection('conn-qcc'), true);
     const onDisk = JSON.parse(readFileSync(join(dir, 'session-tool-grants.json'), 'utf8'));

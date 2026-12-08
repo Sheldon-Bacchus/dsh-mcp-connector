@@ -123,6 +123,7 @@ function createFullHarness({
   ],
   onProvision,
   onDisable,
+  probeStdio,
 } = {}) {
   const sd = storageDomain ?? createInMemoryStorageDomain(initialConnections);
   const registeredRoutes = new Map();
@@ -130,6 +131,9 @@ function createFullHarness({
   const loaderEntries = new Map();
   const cleanups = [];
   const toolSchemas = new Map();
+  const modelTools = new Map();
+  const hostServices = new Map();
+  const listeners = new Map();
   const guards = [];
   const restrictions = new Map();
 
@@ -155,8 +159,8 @@ function createFullHarness({
     get: (id) => agents.find((a) => a.id === id),
   };
   const toolsSvc = {
-    register: () => () => {},
-    definitions: () => [...toolSchemas.values()].map((s) => ({ name: s.name })),
+    register: (def) => { modelTools.set(def.name, def); return () => modelTools.delete(def.name); },
+    definitions: () => [...modelTools.values(), ...toolSchemas.values()],
     schemas: () => [...toolSchemas.values()],
     guard: (fn) => {
       guards.push(fn);
@@ -229,7 +233,8 @@ function createFullHarness({
       if (typeof cleanup === 'function') cleanups.push(cleanup);
       return cleanup;
     },
-    on: () => () => {},
+    reflect: { provide(name, service) { hostServices.set(name, service); return () => hostServices.delete(name); } },
+    on(name, listener) { listeners.set(name, listener); return () => listeners.delete(name); },
     inject(deps, cb) {
       const scope = {
         effect: (fn) => ctx.effect(fn),
@@ -263,6 +268,7 @@ function createFullHarness({
     account: 'default',
     showSidebarEntry: true,
     compactManagementTools: false,
+    ...(probeStdio ? { __probeStdio: probeStdio } : {}),
     locale: 'zh-CN',
     frameAncestors: ['self'],
   };
@@ -303,6 +309,9 @@ function createFullHarness({
     agentA,
     agentB,
     toolSchemas,
+    modelTools,
+    hostServices,
+    listeners,
     restrictions,
     callWebApi,
     getSlashCatalog,
@@ -947,4 +956,160 @@ test('isEffectiveSubagentAgent recognizes subagents carrying parentSession while
   assert.equal(isEffectiveSubagentAgent(realSubagent), true);
   assert.equal(isEffectiveSubagentAgent(pureFork), false);
   assert.equal(isEffectiveSubagentAgent(explicitForkWithOrigin), false);
+});
+
+
+test('T4: cold preview, late commit, warm and the frozen-step boundary use the exact target', async () => {
+  const connectionKey = 'cold', publicName = 'mcp__film-studio__script_stats';
+  const record = {
+    key: connectionKey, connectorId: '__json__', kind: 'json', name: 'Film', serverName: 'film-studio',
+    transport: 'stdio', command: 'node', args: ['fixture'], enabled: true, injectionMode: 'session',
+    createdAt: 1, updatedAt: 1,
+  };
+  const storageDomain = createInMemoryStorageDomain([record], {
+    connection_scopes: [['active', { key: 'active', version: 1, revision: 1, updatedAt: 1,
+      bindings: [{ connectionKey, global: false, projects: ['ws_a'] }], history: [] }]],
+  });
+  const tools = [{ name: 'script_stats', inputSchema: { type: 'object' } }];
+  let probeList = tools, provisions = 0, nativeCalls = 0, failProvision = false, failProbe = false;
+  const h = createFullHarness({
+    storageDomain,
+    onProvision(_id, _config, definitions) {
+      provisions++;
+      if (failProvision) throw new Error('sensitive provision failure');
+      for (const tool of tools) {
+        const name = `mcp__film-studio__${tool.name}`;
+        definitions.set(name, { name, execute() { ++nativeCalls; } });
+      }
+    },
+    onDisable(_id, _config, definitions) { definitions.clear(); },
+    probeStdio: async () => {
+      if (failProbe) throw new Error('sensitive probe failure');
+      return { ok: true, initialized: true, tools: probeList, toolCount: probeList.length };
+    },
+  });
+  await h.start();
+  try {
+    const target = { connectionKey, publicName };
+    const request = { connectionKey, publicNames: [publicName] };
+    const warm = h.modelTools.get('mcp_connector_warm');
+    const session = h.modelTools.get('mcp_connector_session_tools');
+    const run = (action, more = {}, agent = h.agentA) => session.execute({ action, ...request, ...more }, { agent });
+    assert.equal((await warm.execute(target, {})).code, 'SCOPE_DENIED');
+    assert.equal((await warm.execute(target, { agent: h.agentB })).code, 'SCOPE_DENIED');
+    assert.equal((await warm.execute(target, { agent: h.agentA })).code, 'ACTIVATION_REQUIRED');
+    assert.equal((await run('preview-activate')).code, 'CATALOG_MISSING');
+    assert.equal((await run('activate', { confirmed: false, expectedRevision: 0 })).code, 'ACTIVATION_REQUIRED');
+    assert.equal(provisions, 0);
+    const refreshed = await run('refresh-catalog');
+    assert.equal(refreshed.ok, true, JSON.stringify(refreshed));
+    assert.equal(refreshed.detail.complete, true);
+    assert.match(refreshed.detail.toolsListHash, /^[0-9a-f]{64}$/);
+    assert.ok(refreshed.detail.lastVerifiedAt > 0);
+    const cacheTable = storageDomain.tables.get('tool_catalog');
+    const receipt = await cacheTable.get(connectionKey);
+    const beforePreview = provisions;
+    const preview = await run('preview-activate');
+    assert.equal(preview.detail.baseRevision, 0);
+    assert.equal(preview.detail.stale, false);
+    assert.equal(provisions, beforePreview);
+    assert.equal((await run('activate', { confirmed: true, expectedRevision: 1 })).code, 'REVISION_CONFLICT');
+    assert.equal(provisions, beforePreview);
+    failProbe = true;
+    const refreshFailed = await run('refresh-catalog');
+    assert.equal(refreshFailed.code, 'PROVISION_FAILED');
+    assert.doesNotMatch(JSON.stringify(refreshFailed), /sensitive/);
+    assert.equal(provisions, beforePreview);
+    failProbe = false;
+    assert.equal((await run('preview-activate')).detail.stale, true);
+    assert.deepEqual(await cacheTable.get(connectionKey), receipt);
+    failProvision = true;
+    const failed = await run('activate', { confirmed: true, expectedRevision: 0 });
+    assert.equal(failed.code, 'PROVISION_FAILED');
+    assert.doesNotMatch(JSON.stringify(failed), /sensitive/);
+    assert.equal((await run('status')).detail.revision, 0);
+    assert.deepEqual(await cacheTable.get(connectionKey), receipt);
+    failProvision = false;
+    h.toolSchemas.clear();
+    const frozenStep = Object.fromEntries([...h.modelTools, ...[...h.toolSchemas].filter(([name]) => h.canCallTool(h.agentA, name).allowed)]);
+    const previousProvisions = provisions;
+    const decisions = await Promise.all([0, 1].map(() => run('activate', { confirmed: true, expectedRevision: 0 })));
+    assert.equal(decisions.filter((result) => result.ok).length, 1, JSON.stringify(decisions));
+    assert.equal(decisions.filter((result) => result.code === 'REVISION_CONFLICT').length, 1);
+    assert.equal(provisions, previousProvisions + 1);
+    assert.deepEqual(await frozenStep.mcp_connector_warm.execute(target, { agent: h.agentA }), { ready: true, nextInferenceBoundary: true });
+    assert.equal(provisions, previousProvisions + 1, 'warm reuses the current native reference proof');
+    assert.equal(typeof frozenStep[publicName], 'undefined');
+    assert.equal(nativeCalls, 0);
+    const nextStep = Object.fromEntries([...h.toolSchemas].filter(([name]) => h.canCallTool(h.agentA, name).allowed));
+    assert.equal(typeof nextStep[publicName].execute, 'function');
+    nextStep[publicName].execute();
+    assert.equal(nativeCalls, 1);
+    assert.equal((await run('status')).detail.revision, 1);
+    probeList = [{ name: 'different' }];
+    assert.equal((await run('refresh-catalog')).ok, true);
+    assert.equal((await run('status')).detail.activeCount, 1);
+    assert.deepEqual(await warm.execute(target, { agent: h.agentA }), { ready: true, nextInferenceBoundary: true });
+    assert.equal(provisions, previousProvisions + 1);
+    h.toolSchemas.clear();
+    assert.equal((await run('status')).detail.activeCount, 0);
+    const deleted = await warm.execute(target, { agent: h.agentA });
+    assert.equal(deleted.code, 'ACTIVATION_REQUIRED', JSON.stringify(deleted));
+    assert.equal(provisions, previousProvisions + 1);
+    assert.equal(nativeCalls, 1);
+  } finally { h.dispose(); }
+});
+
+
+test('T4: two native calls, including a tokenless cancellation, settle lifecycle leases exactly once', async () => {
+  const connectionKey = 'call-fixture', publicName = 'mcp__call-fixture__read';
+  const record = {
+    key: connectionKey, connectorId: '__json__', kind: 'json', name: 'Calls', serverName: 'call-fixture',
+    transport: 'stdio', command: 'node', args: ['fixture'], enabled: true, injectionMode: 'session',
+    createdAt: 1, updatedAt: 1,
+  };
+  const h = createFullHarness({ initialConnections: [record] });
+  await h.start();
+  try {
+    const lifecycle = h.hostServices.get('mcpConnectorCallLifecycle');
+    const wrap = h.listeners.get('tools/execute');
+    const calls = [];
+    const unsub = lifecycle.subscribeLifecycle((key, snapshot) => {
+      assert.equal(key, connectionKey);
+      calls.push(snapshot.inFlightCalls);
+    });
+    const started = lifecycle.getCallLifecycle(connectionKey);
+    const released = lifecycle.runConnectionTransition(connectionKey, () => {
+      assert.equal(lifecycle.beginCall(connectionKey, started), null);
+    });
+    await released;
+    const barrier = Promise.withResolvers();
+    const first = wrap({ name: publicName, token: Symbol('call'), agent: h.agentA }, async () => {
+      await barrier.promise;
+      throw new Error('native failure');
+    });
+    const cancel = new AbortController();
+    const second = wrap({ name: publicName, signal: cancel.signal, agent: h.agentB }, async () => {
+      await new Promise((resolve) => cancel.signal.addEventListener('abort', resolve, { once: true }));
+      return { isError: true };
+    });
+    assert.equal(lifecycle.getCallLifecycle(connectionKey).inFlightCalls, 2);
+    cancel.abort();
+    await second;
+    assert.equal(lifecycle.getCallLifecycle(connectionKey).inFlightCalls, 1);
+    barrier.resolve();
+    await assert.rejects(first, /native failure/);
+    const ended = lifecycle.getCallLifecycle(connectionKey);
+    assert.equal(ended.inFlightCalls, 0);
+    assert.ok(ended.lastCallEndedAtMonotonic >= ended.lastCallStartedAtMonotonic);
+    assert.deepEqual(calls, [1, 2, 1, 0]);
+    const lease = lifecycle.beginCall(connectionKey, ended);
+    assert.ok(lease);
+    h.dispose();
+    assert.equal(lifecycle.beginCall(connectionKey, ended), null);
+    assert.equal(lifecycle.endCall(lease, 'cancelled'), true);
+    assert.equal(lifecycle.endCall(lease, 'cancelled'), false);
+    assert.equal(lifecycle.getCallLifecycle(connectionKey).inFlightCalls, 0);
+    unsub();
+  } finally { if (h.hostServices.has('mcpConnectorCallLifecycle')) h.dispose(); }
 });
