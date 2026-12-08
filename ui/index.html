@@ -721,6 +721,9 @@
   "请至少勾选一项可导入的服务": "Select at least one importable service",
   "正在导入…": "Importing…",
   " · 凭据键 {keys}（值不返回）": " · credential keys {keys} (values are not returned)",
+  "DSH 会话级 MCP": "DSH session MCP",
+  "DSH 工作区 .mcp.json": "DSH workspace .mcp.json",
+  "DSH 运行时已挂载": "DSH runtime mounted",
   "只读取白名单里的本机配置：DSH 会话级、工作区 .mcp.json、cordis.patch.yml、运行时挂载，以及 Claude Code / Cursor / VS Code / Windsurf / Gemini CLI / Codex CLI。不上传任何内容，结果不含凭据取值。": "Reads only allowlisted local configuration: DSH session-level, workspace .mcp.json, cordis.patch.yml, runtime mounts, plus Claude Code, Cursor, VS Code, Windsurf, Gemini CLI, and Codex CLI. Nothing is uploaded and results contain no credential values.",
   "进行身份验证": "Authenticate",
   "取消授权": "Cancel authorization",
@@ -3743,7 +3746,7 @@
         const endpoint = item.transport === 'stdio' ? item.commandPreview : item.urlPreview;
         const keys = [...(item.envKeys ?? []), ...(item.headerKeys ?? [])];
         const keyNote = keys.length ? t(' · 凭据键 {keys}（值不返回）', { keys: keys.join(', ') }) : '';
-        return '<div class="scan-row' + (item.importable ? '' : ' scan-bad') + '"><label><input type="checkbox" data-scan-key="' + esc(item.scanKey) + '" data-scan-name="' + esc(item.name) + '" data-scan-source="' + esc(item.sourceId) + '"' + (item.importable ? ' checked' : ' disabled') + ' /><span><strong>' + esc(item.name) + '</strong> <span class="scan-meta">' + esc(item.transport || '?') + ' · ' + esc(status) + ' · ' + esc(scope) + '</span><br><span class="scan-meta">' + esc(item.sourceLabel || item.sourceId) + ' · ' + esc(endpoint || '') + esc(keyNote) + '</span></span></label></div>';
+        return '<div class="scan-row' + (item.importable ? '' : ' scan-bad') + '"><label><input type="checkbox" data-scan-key="' + esc(item.scanKey) + '" data-scan-name="' + esc(item.name) + '" data-scan-source="' + esc(item.sourceId) + '"' + (item.importable ? ' checked' : ' disabled') + ' /><span><strong>' + esc(item.name) + '</strong> <span class="scan-meta">' + esc(item.transport || '?') + ' · ' + esc(status) + ' · ' + esc(scope) + '</span><br><span class="scan-meta">' + esc(t(item.sourceLabel || item.sourceId)) + ' · ' + esc(endpoint || '') + esc(keyNote) + '</span></span></label></div>';
       }).join('');
       box.innerHTML = '<div class="field-help">' + esc(r.message) + '</div><div class="scan-list">' + rows + '</div>';
     },

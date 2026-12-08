@@ -705,9 +705,22 @@ test('i18n: 新增的外部同步文案在英文词典里没有缺项', async ()
     '不可导入',
     'action 必须是 scan 或 import',
     '跳过 {count} 项：',
+    'DSH 会话级 MCP',
+    'DSH 工作区 .mcp.json',
+    'DSH 运行时已挂载',
+    '<已隐藏>',
   ];
   const missing = ids.filter((id) => tEn.missing(id));
   assert.deepEqual(missing, [], '英文词典缺项: ' + missing.join(' | '));
+
+  const pub = scan.toPublicExternalCandidate({
+    sourceId: 'dsh-session',
+    sourceApp: 'dsh-session',
+    name: 'srv',
+    url: 'https://example.com/mcp?token=abc',
+  }, { t: tEn });
+  assert.equal(pub.sourceLabel, 'DSH session MCP');
+  assert.equal(pub.urlPreview, 'https://example.com/mcp?<redacted>');
 });
 
 test('ui: 添加连接弹窗含「本机扫描」页签、扫描与导入入口，且英文词典覆盖新文案', async () => {
@@ -719,7 +732,78 @@ test('ui: 添加连接弹窗含「本机扫描」页签、扫描与导入入口�
   assert.match(uiHtml, /#scan-results/, '必须有扫描结果容器');
   assert.match(uiHtml, /scopeFieldHtml\(\{ id: 'scan-scope' \}\)/, '必须复用 scopeFieldHtml');
   assert.match(uiHtml, /id="scan-injection"/, '必须有注入模式选择');
-  for (const label of ['本机扫描', '扫描本机配置', '导入选中项', '注入模式', '可导入', '已纳管', '宿主已挂载冲突']) {
+  for (const label of ['本机扫描', '扫描本机配置', '导入选中项', '注入模式', '可导入', '已纳管', '宿主已挂载冲突', 'DSH 会话级 MCP', 'DSH 工作区 .mcp.json', 'DSH 运行时已挂载']) {
     assert.ok(uiHtml.includes('"' + label + '"'), 'UI 英文词典缺少: ' + label);
   }
+});
+
+test('hardening: 短空格凭据脱敏、TOML 子表、YAML 转义/空注释、slug 去重与事件/Smart 名单', async () => {
+  // P1: 空格分隔的短凭据与 Bearer token 均不得泄露
+  const preview = scan.redactCommandPreview('npx', ['-y', '@acme/mcp', '--api-key', 'short123', 'Bearer shorttok', '--token=abc123']);
+  assert.equal(preview.includes('short123'), false, '空格分隔短 --api-key 不得泄露: ' + preview);
+  assert.equal(preview.includes('shorttok'), false, '空格分隔 Bearer 短令牌不得泄露: ' + preview);
+  assert.equal(preview.includes('abc123'), false, '等号连接短令牌不得泄露: ' + preview);
+  assert.match(preview, /--api-key \*\*\*/);
+  assert.match(preview, /Bearer \*\*\*/);
+  assert.match(preview, /--token=\*\*\*/);
+  assert.equal(scan.redactCommandPreview('python', ['/opt/h3/server.py', '--port', '7777']), 'python /opt/h3/server.py --port 7777');
+
+  // P2: selectExternalCandidates 按 slug serverName 去重，且显式非空全空白 items 不回退全量导入
+  const dupPool = [
+    { sourceId: 's1', name: 'My Server', serverName: 'my-server', transport: 'stdio', command: 'node', importable: true },
+    { sourceId: 's2', name: 'my_server', serverName: 'my-server', transport: 'stdio', command: 'node', importable: true },
+  ];
+  const deduped = scan.selectExternalCandidates(dupPool, []);
+  assert.equal(deduped.selected.length, 1);
+  assert.deepEqual(deduped.skipped.map((x) => x.reason), ['duplicate-name']);
+
+  const blankItems = scan.selectExternalCandidates(dupPool, ['', { name: '  ' }]);
+  assert.equal(blankItems.selected.length, 0, '全空白 items 不得回退导入全部');
+  assert.equal(blankItems.skipped.length, 2);
+
+  // P2: Codex TOML 子表 [mcp_servers.foo.env] / [mcp_servers.foo.headers]
+  const toml = scan.extractCodexTomlServers([
+    '[mcp_servers.foo]',
+    'command = "node"',
+    '[mcp_servers.foo.env]',
+    'API_KEY = "subtable-secret"',
+    '[mcp_servers.bar]',
+    'url = "https://example.com/mcp"',
+    '[mcp_servers.bar.headers]',
+    '"X-Auth" = "hdr-secret"',
+  ].join('\n'));
+  assert.deepEqual(Object.keys(toml).sort(), ['bar', 'foo']);
+  assert.deepEqual(toml.foo.env, { API_KEY: 'subtable-secret' });
+  assert.deepEqual(toml.bar.headers, { 'X-Auth': 'hdr-secret' });
+
+  // P2: 内置 YAML 子集解析器（含 \" 转义、注释行与空注释文件）
+  const yamlSample = [
+    '- id: esc-1',
+    '  name: "@deepseek-ai/dsh-mcp-client"',
+    '  config:',
+    '    serverName: esc-srv',
+    '    command: "node"',
+    '    args: ["a \\"quoted\\" # not comment", "b"]',
+  ].join('\n');
+  const rows = scan.parsePatchEntries(yamlSample, { parse: scan.parseYamlSubset });
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0].config.args, ['a "quoted" # not comment', 'b']);
+  assert.deepEqual(scan.parsePatchEntries('# only comment\n\n', { parse: scan.parseYamlSubset }), []);
+
+  // P2: Windows 下注入隔离 homedir 不应读取宿主机 %APPDATA%
+  const targets = scan.scanHostTargets('C:/tmp/isolated-home', 'win32');
+  assert.ok(targets.every((entry) => entry.file.startsWith('C:/tmp/isolated-home/')));
+
+  // P2: StatusEventHub 默认事件映射 & Smart 管理工具黑名单
+  const { observeStatusEvents } = await import('../lib/status-events.js');
+  const seenEvents = [];
+  const wrappedApi = observeStatusEvents(
+    { async importExternalMcp() { return { ok: true }; } },
+    { publish(type) { seenEvents.push(type); } },
+  );
+  await wrappedApi.importExternalMcp({});
+  assert.deepEqual(seenEvents, ['connections']);
+
+  const { MCP_CONNECTOR_MANAGEMENT_NAMES } = await import('../lib/tools.js');
+  assert.ok(MCP_CONNECTOR_MANAGEMENT_NAMES.includes('mcp_connector_sync_external'));
 });
