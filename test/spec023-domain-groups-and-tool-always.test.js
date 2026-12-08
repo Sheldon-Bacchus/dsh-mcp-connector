@@ -124,6 +124,7 @@ function createFullHarness({
   onProvision,
   onDisable,
   probeStdio,
+  requestTimeoutMs = 3_000,
 } = {}) {
   const sd = storageDomain ?? createInMemoryStorageDomain(initialConnections);
   const registeredRoutes = new Map();
@@ -259,7 +260,7 @@ function createFullHarness({
     __sessionToolGrantsPath: join(mkdtempSync(join(tmpdir(), 'mcp-grants-spec023-')), 'session-tool-grants.json'),
     entryPrefix: 'mcp',
     callbackTimeoutMs: 10_000,
-    requestTimeoutMs: 3_000,
+    requestTimeoutMs,
     startupTimeoutMs: 3_000,
     refreshSkewMs: 60_000,
     refreshRetryBaseMs: 1_000,
@@ -1112,4 +1113,60 @@ test('T4: two native calls, including a tokenless cancellation, settle lifecycle
     assert.equal(lifecycle.getCallLifecycle(connectionKey).inFlightCalls, 0);
     unsub();
   } finally { if (h.hostServices.has('mcpConnectorCallLifecycle')) h.dispose(); }
+});
+
+test('T4: partial multi-target activate failure reclaims unverified dormant session connection', async () => {
+  const connectionKey = 'partial-cold';
+  const okToolName = 'mcp__partial-srv__ok';
+  const missingToolName = 'mcp__partial-srv__missing';
+  const record = {
+    key: connectionKey, connectorId: '__json__', kind: 'json', name: 'Partial', serverName: 'partial-srv',
+    transport: 'stdio', command: 'node', args: ['fixture'], enabled: true, injectionMode: 'session',
+    createdAt: 1, updatedAt: 1,
+  };
+  const storageDomain = createInMemoryStorageDomain([record], {
+    connection_scopes: [['active', { key: 'active', version: 1, revision: 1, updatedAt: 1,
+      bindings: [{ connectionKey, global: false, projects: ['ws_a'] }], history: [] }]],
+  });
+  let disables = 0;
+  const h = createFullHarness({
+    storageDomain,
+    requestTimeoutMs: 50,
+    onProvision(_id, _config, definitions) {
+      definitions.set(okToolName, { name: okToolName, execute() {} });
+    },
+    onDisable(_id, _config, definitions) {
+      disables += 1;
+      definitions.clear();
+    },
+    probeStdio: async () => ({
+      ok: true,
+      initialized: true,
+      tools: [
+        { name: 'ok', inputSchema: { type: 'object' } },
+        { name: 'missing', inputSchema: { type: 'object' } },
+      ],
+      toolCount: 2,
+    }),
+  });
+  await h.start();
+  try {
+    const session = h.modelTools.get('mcp_connector_session_tools');
+    const run = (action, more = {}) => session.execute({
+      action,
+      connectionKey,
+      publicNames: [okToolName, missingToolName],
+      ...more,
+    }, { agent: h.agentA });
+    const refreshed = await run('refresh-catalog');
+    assert.equal(refreshed.ok, true);
+    const disablesBefore = disables;
+
+    const actRes = await run('activate', { confirmed: true, expectedRevision: 0 });
+    assert.equal(actRes.ok, false);
+    assert.equal(actRes.code, 'PROVISION_TIMEOUT');
+    assert.equal((await run('status')).detail.activeCount, 0);
+    assert.ok(disables > disablesBefore, 'partial multi-target activate failure must disable unverified dormant session connection');
+    assert.equal(h.toolSchemas.size, 0);
+  } finally { h.dispose(); }
 });

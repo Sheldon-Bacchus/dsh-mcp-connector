@@ -2649,7 +2649,197 @@ test('smoke: T4 cold/warm tools apply under the real dsh-tools ToolsService.regi
   }
 });
 
-test('smoke: P1-3/P1-4/P1-2 independent snapshot provision rollback, disk GrantJournal adoption, and tokenless execute lease', async (t) => {
+test('smoke: P1-3 snapshot provision failure rollback restores original enabled fingerprint and original args', async (t) => {
+  if (!asarStatus.ok || !existsSync(join(DEFAULT_ASAR_DEPS_ROOT, 'node_modules', '@deepseek-ai', 'cordis', 'package.json'))) {
+    t.skip(`app.asar dependencies unavailable: ${asarStatus.reason || 'missing extracted packages'}`);
+    return;
+  }
+
+  const [{ Context }, plugin] = await Promise.all([
+    import('@deepseek-ai/cordis'),
+    import('../lib/index.js'),
+  ]);
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-mcp-t4-p13-'));
+  const prevDshHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = tmpDir;
+
+  try {
+    const baseStorage = makeFakeStorageDomain();
+    const seededDomain = await baseStorage.open({
+      tables: {
+        connections: {},
+        grants: {},
+        catalog: {},
+        snapshots: {},
+        governance: {},
+        connection_scopes: {},
+        tool_catalog: {},
+        connection_statistics: {},
+        domain_groups: {},
+        tool_injection_overrides: {},
+      },
+    });
+    const dormantSnapRec = {
+      key: 'conn-snap-dormant',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'snapdormant',
+      serverName: 'snapdormant',
+      transport: 'stdio',
+      command: 'node',
+      args: ['-e', 'snap-orig'],
+      env: {},
+      cwd: '',
+      headers: {},
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const failTargetRec = {
+      key: 'conn-fail-target',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'failtarget',
+      serverName: 'failtarget',
+      transport: 'stdio',
+      command: 'node',
+      args: ['-e', 'orig'],
+      env: {},
+      cwd: '',
+      headers: {},
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    await seededDomain.tables.get('connections').put(dormantSnapRec.key, dormantSnapRec);
+    await seededDomain.tables.get('connections').put(failTargetRec.key, failTargetRec);
+    await seededDomain.tables.get('connection_scopes').put('active', {
+      key: 'active',
+      version: 1,
+      revision: 1,
+      updatedAt: 1000,
+      history: [],
+      bindings: [
+        { connectionKey: dormantSnapRec.key, global: false, projects: ['ws-snap'] },
+        { connectionKey: failTargetRec.key, global: false, projects: ['ws-b'] },
+      ],
+    });
+    await seededDomain.tables.get('snapshots').put('snap-fail-prov', {
+      key: 'snap-fail-prov',
+      createdAt: 500,
+      updatedAt: 500,
+      reason: 'manual',
+      targetKeys: [dormantSnapRec.key, failTargetRec.key],
+      records: [
+        { ...dormantSnapRec, args: ['-e', 'snap-v2'] },
+        { ...failTargetRec, args: ['-e', 'fail-prov'] },
+      ],
+      absentKeys: [],
+    });
+
+    const ctx = new Context();
+    const activeTools = new Set();
+    const loaderEntries = new Map();
+    const registeredTools = new Map();
+    const sessionSnap = { id: 'sess-snap', header: { cwd: join(tmpDir, 'proj-snap') } };
+    const sessionB = { id: 'sess-b', header: { cwd: join(tmpDir, 'proj-b') } };
+    const agents = [{ id: 'agent-b', session: sessionB }];
+    let failUpdateServer = null;
+
+    ctx.provide('tools', {
+      definitions: () => [...activeTools].map((name) => ({ name })),
+      register: (def) => {
+        if (def?.name) registeredTools.set(def.name, def);
+        return () => {};
+      },
+      guard: () => () => {},
+      restrict: () => () => {},
+    });
+    ctx.provide('storageDomain', baseStorage);
+    ctx.provide('loader', {
+      entries: () => [...loaderEntries.values()],
+      resolve: (id) => {
+        const found = loaderEntries.get(id);
+        if (!found) throw new Error(`missing entry ${id}`);
+        return found;
+      },
+      create: async (entry) => {
+        loaderEntries.set(entry.id, { id: entry.id, options: { name: entry.name, config: entry.config, disabled: entry.disabled } });
+        if (!entry.disabled) activeTools.add(`mcp__${entry.config.serverName}__ping`);
+      },
+      update: async (id, patch) => {
+        const cur = loaderEntries.get(id);
+        const cfg = patch.config ?? cur.options.config;
+        const disabled = patch.disabled ?? cur.options.disabled;
+        if (failUpdateServer && cfg.serverName === failUpdateServer && disabled === false) {
+          throw new Error(`simulated provision failure on ${cfg.serverName}`);
+        }
+        loaderEntries.set(id, { id, options: { ...cur.options, config: cfg, disabled } });
+        const toolName = `mcp__${cfg.serverName}__ping`;
+        if (disabled) activeTools.delete(toolName);
+        else activeTools.add(toolName);
+      },
+      remove: async (id) => {
+        const cur = loaderEntries.get(id);
+        loaderEntries.delete(id);
+        if (cur?.options?.config?.serverName) activeTools.delete(`mcp__${cur.options.config.serverName}__ping`);
+      },
+      disable: async () => {},
+      enable: async () => {},
+    });
+    ctx.provide('workspaceRegistry', {
+      list: () => [
+        { id: 'ws-snap', path: join(tmpDir, 'proj-snap'), sessionIds: [] },
+        { id: 'ws-b', path: join(tmpDir, 'proj-b'), sessionIds: ['agent-b', 'sess-b'] },
+      ],
+      get: (id) => (id === 'ws-snap' || id === 'ws-b' ? { id } : null),
+      findByPath: () => null,
+    });
+    ctx.provide('agents', {
+      list: () => agents,
+      get: (id) => agents.find((a) => a.id === id),
+    });
+
+    const fork = ctx.plugin(plugin, {
+      catalogUrl: '',
+      persistSecrets: true,
+      openBrowser: false,
+      deferAlwaysUntilWorkspace: true,
+      idleReleaseTtlMs: 0,
+      __sessionToolGrantsDisabled: true,
+      __metricsDisabled: true,
+    });
+    await fork;
+
+    const snapshotTool = registeredTools.get('mcp_connector_snapshot');
+    assert.ok(snapshotTool);
+    assert.equal(activeTools.has('mcp__snapdormant__ping'), false, 'snapdormant must start dormant');
+    failUpdateServer = 'failtarget';
+    const restoreRes = await snapshotTool.execute({ action: 'restore', snapshotId: 'snap-fail-prov' });
+    failUpdateServer = null;
+    assert.equal(restoreRes.ok, false);
+    assert.equal(activeTools.has('mcp__snapdormant__ping'), false);
+
+    agents.push({ id: 'agent-snap', session: sessionSnap });
+    ctx.emit('session/event', sessionSnap, { type: 'turn/start', data: { turn: 1 } });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(activeTools.has('mcp__snapdormant__ping'), true, 'rolled-back dormant snapdormant must wake immediately without generation mismatch');
+    const snapEntry = [...loaderEntries.values()].find((e) => e.options?.config?.serverName === 'snapdormant');
+    assert.deepEqual(snapEntry?.options?.config?.args?.slice(-2), ['-e', 'snap-orig'], 'awakened snapdormant must carry original snap-orig args');
+
+    await fork.dispose();
+    await ctx.fiber.dispose();
+  } finally {
+    if (prevDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevDshHome;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('smoke: P1-4 cross-process disk GrantJournal adoption updates configFingerprint without touching grants table', async (t) => {
   if (!asarStatus.ok || !existsSync(join(DEFAULT_ASAR_DEPS_ROOT, 'node_modules', '@deepseek-ai', 'cordis', 'package.json'))) {
     t.skip(`app.asar dependencies unavailable: ${asarStatus.reason || 'missing extracted packages'}`);
     return;
@@ -2661,7 +2851,7 @@ test('smoke: P1-3/P1-4/P1-2 independent snapshot provision rollback, disk GrantJ
     import('../lib/index.js'),
   ]);
 
-  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-mcp-t4-regression-'));
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-mcp-t4-p14-'));
   const journalDir = join(tmpDir, 'grant-journal');
   const prevDshHome = process.env.DSH_HOME;
   const origFetch = globalThis.fetch;
@@ -2698,23 +2888,6 @@ test('smoke: P1-3/P1-4/P1-2 independent snapshot provision rollback, disk GrantJ
       connectorIds: ['__json__'],
       updatedAt: now - 5_000,
     });
-    const dormantSnapRec = {
-      key: 'conn-snap-dormant',
-      connectorId: '__json__',
-      kind: 'json',
-      name: 'snapdormant',
-      serverName: 'snapdormant',
-      transport: 'stdio',
-      command: 'node',
-      args: ['-e', 'snap-orig'],
-      env: {},
-      cwd: '',
-      headers: {},
-      enabled: true,
-      injectionMode: 'always',
-      createdAt: 1000,
-      updatedAt: 1000,
-    };
     const dormantOAuthRec = {
       key: 'conn-journal-oauth',
       connectorId: '__json__',
@@ -2730,26 +2903,7 @@ test('smoke: P1-3/P1-4/P1-2 independent snapshot provision rollback, disk GrantJ
       createdAt: 1000,
       updatedAt: 1000,
     };
-    const tokenlessRec = {
-      key: 'conn-tokenless',
-      connectorId: '__json__',
-      kind: 'json',
-      name: 'tokenless',
-      serverName: 'tokenless',
-      transport: 'stdio',
-      command: 'node',
-      args: ['-e', 'orig'],
-      env: {},
-      cwd: '',
-      headers: {},
-      enabled: true,
-      injectionMode: 'always',
-      createdAt: 1000,
-      updatedAt: 1000,
-    };
-    await seededDomain.tables.get('connections').put(dormantSnapRec.key, dormantSnapRec);
     await seededDomain.tables.get('connections').put(dormantOAuthRec.key, dormantOAuthRec);
-    await seededDomain.tables.get('connections').put(tokenlessRec.key, tokenlessRec);
     await seededDomain.tables.get('connection_scopes').put('active', {
       key: 'active',
       version: 1,
@@ -2757,42 +2911,19 @@ test('smoke: P1-3/P1-4/P1-2 independent snapshot provision rollback, disk GrantJ
       updatedAt: 1000,
       history: [],
       bindings: [
-        { connectionKey: dormantSnapRec.key, global: false, projects: ['ws-snap'] },
         { connectionKey: dormantOAuthRec.key, global: false, projects: ['ws-a'] },
-        { connectionKey: tokenlessRec.key, global: false, projects: ['ws-b'] },
       ],
-    });
-    await seededDomain.tables.get('snapshots').put('snap-fail-prov', {
-      key: 'snap-fail-prov',
-      createdAt: 500,
-      updatedAt: 500,
-      reason: 'manual',
-      targetKeys: [dormantSnapRec.key, tokenlessRec.key],
-      records: [
-        { ...dormantSnapRec, args: ['-e', 'snap-v2'] },
-        { ...tokenlessRec, args: ['-e', 'fail-prov'] },
-      ],
-      absentKeys: [],
     });
 
     const ctx = new Context();
     const activeTools = new Set();
     const loaderEntries = new Map();
-    const registeredTools = new Map();
-    const sessionSnap = { id: 'sess-snap', header: { cwd: join(tmpDir, 'proj-snap') } };
     const sessionA = { id: 'sess-a', header: { cwd: join(tmpDir, 'proj-a') } };
-    const sessionB = { id: 'sess-b', header: { cwd: join(tmpDir, 'proj-b') } };
-    const agentB = { id: 'agent-b', session: sessionB };
-    const agents = [agentB];
-    let failUpdateServer = null;
-    let disableCalls = 0;
+    const agents = [];
 
     ctx.provide('tools', {
       definitions: () => [...activeTools].map((name) => ({ name })),
-      register: (def) => {
-        if (def?.name) registeredTools.set(def.name, def);
-        return () => {};
-      },
+      register: () => () => {},
       guard: () => () => {},
       restrict: () => () => {},
     });
@@ -2812,9 +2943,168 @@ test('smoke: P1-3/P1-4/P1-2 independent snapshot provision rollback, disk GrantJ
         const cur = loaderEntries.get(id);
         const cfg = patch.config ?? cur.options.config;
         const disabled = patch.disabled ?? cur.options.disabled;
-        if (failUpdateServer && cfg.serverName === failUpdateServer && disabled === false) {
-          throw new Error(`simulated provision failure on ${cfg.serverName}`);
-        }
+        loaderEntries.set(id, { id, options: { ...cur.options, config: cfg, disabled } });
+        const toolName = `mcp__${cfg.serverName}__ping`;
+        if (disabled) activeTools.delete(toolName);
+        else activeTools.add(toolName);
+      },
+      remove: async (id) => {
+        const cur = loaderEntries.get(id);
+        loaderEntries.delete(id);
+        if (cur?.options?.config?.serverName) activeTools.delete(`mcp__${cur.options.config.serverName}__ping`);
+      },
+      disable: async () => {},
+      enable: async () => {},
+    });
+    ctx.provide('workspaceRegistry', {
+      list: () => [{ id: 'ws-a', path: join(tmpDir, 'proj-a'), sessionIds: [] }],
+      get: (id) => (id === 'ws-a' ? { id } : null),
+      findByPath: () => null,
+    });
+    ctx.provide('agents', {
+      list: () => agents,
+      get: (id) => agents.find((a) => a.id === id),
+    });
+
+    globalThis.fetch = async (url) => {
+      throw new Error(`unexpected fetch to ${url} when journal adopted cross-process token`);
+    };
+
+    const fork = ctx.plugin(plugin, {
+      catalogUrl: '',
+      persistSecrets: true,
+      __grantJournalDir: journalDir,
+      openBrowser: false,
+      deferAlwaysUntilWorkspace: true,
+      idleReleaseTtlMs: 0,
+      refreshSkewMs: 30,
+      __sessionToolGrantsDisabled: true,
+      __metricsDisabled: true,
+    });
+    await fork;
+    assert.equal(activeTools.has('mcp__journaloauth__ping'), false, 'journaloauth must start dormant');
+
+    const externalJournal = new GrantJournal({ rootDir: journalDir });
+    await externalJournal.put({
+      key: grantKey,
+      issuer: 'https://issuer.example.test',
+      clientId: 'cid',
+      scope: 'read',
+      account: 'default',
+      accessToken: 'tok-cross-proc',
+      accessTokenExpiresAt: Date.now() + 60_000,
+      refreshToken: 'ref-v2',
+      authorizedResources: ['https://mcp.example.test/mcp'],
+      connectorIds: ['__json__'],
+      updatedAt: Date.now() + 1_000,
+    });
+    assert.equal((await seededDomain.tables.get('grants').get(grantKey))?.accessToken, 'tok-v1');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    agents.push({ id: 'agent-a', session: sessionA });
+    ctx.emit('session/event', sessionA, { type: 'turn/start', data: { turn: 1 } });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(activeTools.has('mcp__journaloauth__ping'), true, 'journaloauth must wake cleanly after disk GrantJournal adoption');
+    const oauthEntry = [...loaderEntries.values()].find((e) => e.options?.config?.serverName === 'journaloauth');
+    assert.equal(oauthEntry?.options?.config?.headers?.Authorization, 'Bearer tok-cross-proc');
+
+    await fork.dispose();
+    await ctx.fiber.dispose();
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevDshHome;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('smoke: P1-2 tokenless tools/execute lease blocks idle-ttl release until completion and settles via noteCallSettled', async (t) => {
+  if (!asarStatus.ok || !existsSync(join(DEFAULT_ASAR_DEPS_ROOT, 'node_modules', '@deepseek-ai', 'cordis', 'package.json'))) {
+    t.skip(`app.asar dependencies unavailable: ${asarStatus.reason || 'missing extracted packages'}`);
+    return;
+  }
+
+  const [{ Context }, plugin] = await Promise.all([
+    import('@deepseek-ai/cordis'),
+    import('../lib/index.js'),
+  ]);
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-mcp-t4-p12-'));
+  const prevDshHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = tmpDir;
+
+  try {
+    const baseStorage = makeFakeStorageDomain();
+    const seededDomain = await baseStorage.open({
+      tables: {
+        connections: {},
+        grants: {},
+        catalog: {},
+        snapshots: {},
+        governance: {},
+        connection_scopes: {},
+        tool_catalog: {},
+        connection_statistics: {},
+        domain_groups: {},
+        tool_injection_overrides: {},
+      },
+    });
+    const tokenlessRec = {
+      key: 'conn-tokenless',
+      connectorId: '__json__',
+      kind: 'json',
+      name: 'tokenless',
+      serverName: 'tokenless',
+      transport: 'stdio',
+      command: 'node',
+      args: ['-e', 'orig'],
+      env: {},
+      cwd: '',
+      headers: {},
+      enabled: true,
+      injectionMode: 'always',
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    await seededDomain.tables.get('connections').put(tokenlessRec.key, tokenlessRec);
+    await seededDomain.tables.get('connection_scopes').put('active', {
+      key: 'active',
+      version: 1,
+      revision: 1,
+      updatedAt: 1000,
+      history: [],
+      bindings: [{ connectionKey: tokenlessRec.key, global: false, projects: ['ws-b'] }],
+    });
+
+    const ctx = new Context();
+    const activeTools = new Set();
+    const loaderEntries = new Map();
+    const sessionB = { id: 'sess-b', header: { cwd: join(tmpDir, 'proj-b') } };
+    const agents = [{ id: 'agent-b', session: sessionB }];
+    let disableCalls = 0;
+
+    ctx.provide('tools', {
+      definitions: () => [...activeTools].map((name) => ({ name })),
+      register: () => () => {},
+      guard: () => () => {},
+      restrict: () => () => {},
+    });
+    ctx.provide('storageDomain', baseStorage);
+    ctx.provide('loader', {
+      entries: () => [...loaderEntries.values()],
+      resolve: (id) => {
+        const found = loaderEntries.get(id);
+        if (!found) throw new Error(`missing entry ${id}`);
+        return found;
+      },
+      create: async (entry) => {
+        loaderEntries.set(entry.id, { id: entry.id, options: { name: entry.name, config: entry.config, disabled: entry.disabled } });
+        if (!entry.disabled) activeTools.add(`mcp__${entry.config.serverName}__ping`);
+      },
+      update: async (id, patch) => {
+        const cur = loaderEntries.get(id);
+        const cfg = patch.config ?? cur.options.config;
+        const disabled = patch.disabled ?? cur.options.disabled;
         loaderEntries.set(id, { id, options: { ...cur.options, config: cfg, disabled } });
         const toolName = `mcp__${cfg.serverName}__ping`;
         if (disabled) {
@@ -2833,12 +3123,8 @@ test('smoke: P1-3/P1-4/P1-2 independent snapshot provision rollback, disk GrantJ
       enable: async () => {},
     });
     ctx.provide('workspaceRegistry', {
-      list: () => [
-        { id: 'ws-snap', path: join(tmpDir, 'proj-snap'), sessionIds: [] },
-        { id: 'ws-a', path: join(tmpDir, 'proj-a'), sessionIds: [] },
-        { id: 'ws-b', path: join(tmpDir, 'proj-b'), sessionIds: ['agent-b', 'sess-b'] },
-      ],
-      get: (id) => (['ws-snap', 'ws-a', 'ws-b'].includes(id) ? { id } : null),
+      list: () => [{ id: 'ws-b', path: join(tmpDir, 'proj-b'), sessionIds: ['agent-b', 'sess-b'] }],
+      get: (id) => (id === 'ws-b' ? { id } : null),
       findByPath: () => null,
     });
     ctx.provide('agents', {
@@ -2846,70 +3132,17 @@ test('smoke: P1-3/P1-4/P1-2 independent snapshot provision rollback, disk GrantJ
       get: (id) => agents.find((a) => a.id === id),
     });
 
-    globalThis.fetch = async (url) => {
-      throw new Error(`unexpected fetch to ${url} when journal adopted cross-process token`);
-    };
-
     const fork = ctx.plugin(plugin, {
       catalogUrl: '',
       persistSecrets: true,
-      __grantJournalDir: journalDir,
       openBrowser: false,
       deferAlwaysUntilWorkspace: true,
       idleReleaseTtlMs: 45,
-      refreshSkewMs: 30,
       __sessionToolGrantsDisabled: true,
       __metricsDisabled: true,
     });
     await fork;
 
-    // 1. P1-3 (isolated, NO OAuth involvement): snapshot restore fails at provision stage while rolling back dormant snapdormant ->
-    // must restore original enabled fingerprint so immediate turn/start wakes snapdormant cleanly without generation mismatch.
-    const snapshotTool = registeredTools.get('mcp_connector_snapshot');
-    assert.ok(snapshotTool);
-    assert.equal(activeTools.has('mcp__snapdormant__ping'), false, 'snapdormant must start dormant');
-    failUpdateServer = 'tokenless';
-    const restoreRes = await snapshotTool.execute({ action: 'restore', snapshotId: 'snap-fail-prov' });
-    failUpdateServer = null;
-    assert.equal(restoreRes.ok, false);
-    assert.equal(activeTools.has('mcp__snapdormant__ping'), false);
-
-    agents.push({ id: 'agent-snap', session: sessionSnap });
-    ctx.emit('session/event', sessionSnap, { type: 'turn/start', data: { turn: 1 } });
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    assert.equal(activeTools.has('mcp__snapdormant__ping'), true, 'rolled-back dormant non-OAuth snapdormant must wake immediately without generation mismatch');
-
-    // 2. P1-4 (disk GrantJournal ONLY — fake grants table stays stale with tok-v1!):
-    // simulate another DSH process writing rotated token ONLY to the disk journal file before scheduled refresh fires.
-    const externalJournal = new GrantJournal({ rootDir: journalDir });
-    await externalJournal.put({
-      key: grantKey,
-      issuer: 'https://issuer.example.test',
-      clientId: 'cid',
-      scope: 'read',
-      account: 'default',
-      accessToken: 'tok-cross-proc',
-      accessTokenExpiresAt: Date.now() + 60_000,
-      refreshToken: 'ref-v2',
-      authorizedResources: ['https://mcp.example.test/mcp'],
-      connectorIds: ['__json__'],
-      updatedAt: Date.now() + 1_000,
-    });
-    // Confirm domain grants table still holds stale tok-v1
-    assert.equal((await seededDomain.tables.get('grants').get(grantKey))?.accessToken, 'tok-v1');
-    await new Promise((resolve) => setTimeout(resolve, 200));
-
-    // Wake journaloauth in ws-a: must adopt disk journal tok-cross-proc, update fingerprint, and wake cleanly.
-    agents.push({ id: 'agent-a', session: sessionA });
-    ctx.emit('session/event', sessionA, { type: 'turn/start', data: { turn: 1 } });
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    assert.equal(activeTools.has('mcp__journaloauth__ping'), true, 'journaloauth must wake cleanly after disk GrantJournal adoption');
-    const oauthEntry = [...loaderEntries.values()].find((e) => e.options?.config?.serverName === 'journaloauth');
-    assert.equal(oauthEntry?.options?.config?.headers?.Authorization, 'Bearer tok-cross-proc');
-
-    // 3. P1-2: tokenless tools/execute call must suspend TTL, keep connection alive while running, and settle via noteCallSettled.
-    ctx.emit('session/event', sessionB, { type: 'turn/start', data: { turn: 1 } });
-    await new Promise((resolve) => setTimeout(resolve, 25));
     assert.equal(activeTools.has('mcp__tokenless__ping'), true);
     const disableBeforeCall = disableCalls;
     let releaseCall;
@@ -2927,7 +3160,6 @@ test('smoke: P1-3/P1-4/P1-2 independent snapshot provision rollback, disk GrantJ
     await fork.dispose();
     await ctx.fiber.dispose();
   } finally {
-    globalThis.fetch = origFetch;
     if (prevDshHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = prevDshHome;
     rmSync(tmpDir, { recursive: true, force: true });

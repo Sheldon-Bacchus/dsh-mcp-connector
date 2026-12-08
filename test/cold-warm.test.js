@@ -8,7 +8,7 @@ import { createToolCatalogRecord, toolCatalogCacheView } from '../lib/tool-catal
 import { createColdTargetGate } from '../lib/cold-warm.js';
 import { listMcpTools } from '../lib/mcp-http.js';
 import { probeStdioInitialization } from '../lib/mcp-validation.js';
-import { buildEntryConfig } from '../lib/mcp-provision.js';
+import { buildEntryConfig, provision } from '../lib/mcp-provision.js';
 import { registerTools } from '../lib/tools.js';
 
 const target = { connectionKey: 'fixture', publicName: 'mcp__fixture__read' };
@@ -503,4 +503,85 @@ test('P1: buildEntryConfig passes startupTimeoutMs for streamable-http when spec
   const rec = { key: 'http-1', serverName: 'http1', transport: 'streamable-http', url: 'https://mcp.example.test/mcp' };
   assert.equal('startupTimeoutMs' in buildEntryConfig(rec, new Map()), false);
   assert.equal(buildEntryConfig(rec, new Map(), { startupTimeoutMs: 4321 }).startupTimeoutMs, 4321);
+});
+
+test('P1-1: handoff window between finished timed-out flight1 and immediately cancelled flight2 cleans up mount', async () => {
+  const record = { key: 'k-warm-handoff', serverName: 'warmhandoff', enabled: true, injectionMode: 'session' };
+  const defs = new Map();
+  let disableCount = 0;
+  const controller = createLazySpawnController({ tools: { definitions: () => [...defs.values()] } }, {
+    pollIntervalMs: 5,
+    getRecord: (key) => (key === record.key ? record : null),
+    provision: (rec, opts) => controller.runConnectionTransition(rec.key, async () => {
+      controller.noteProvision(rec.key);
+      opts.capturePrevious?.(controller.provisionEpoch(rec.key));
+      defs.set('mcp__warmhandoff__other', { name: 'mcp__warmhandoff__other' });
+    }),
+    disable: async () => {
+      disableCount += 1;
+      defs.clear();
+    },
+  });
+  try {
+    await controller.ensureDormantAtStartup(record);
+    disableCount = 0;
+
+    // flight1 mounts Host but target tool is missing -> times out, cleans targetFlights, queues scheduleLateProvisionDisable
+    const res1 = await controller.ensureProvisioned(record, {
+      targetPublicName: 'mcp__warmhandoff__missing',
+      timeoutMs: 25,
+      generation: controller.configEpoch(record.key),
+      check: () => ({ ok: true, record }),
+    });
+    assert.equal(res1.code, 'PROVISION_TIMEOUT');
+
+    // Immediately (before scheduleLateProvisionDisable microtask runs) start flight2 and cancel it before provision
+    const abort2 = new AbortController();
+    const wake2 = controller.ensureProvisioned(record, {
+      targetPublicName: 'mcp__warmhandoff__missing',
+      timeoutMs: 100,
+      generation: controller.configEpoch(record.key),
+      check: () => ({ ok: true, record }),
+      signal: abort2.signal,
+    });
+    abort2.abort();
+    const res2 = await wake2;
+    assert.equal(res2.code, 'PROVISION_FAILED');
+
+    await delay(25);
+    assert.equal(controller.isProvisioning(record), false);
+    assert.equal(disableCount, 1, 'flight2 cancelling before provision must still clean up flight1 mount');
+    assert.equal(controller.isDormant(record), true);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test('P2-1: provision clears stale startupTimeoutMs when updating existing entry without startupTimeoutMs', async () => {
+  const rec = { key: 'http-clear', serverName: 'httpclear', transport: 'streamable-http', url: 'https://mcp.example.test/mcp', enabled: true };
+  const entries = new Map();
+  const updates = [];
+  const ctx = {
+    loader: {
+      resolve: (id) => {
+        const found = entries.get(id);
+        if (!found) throw new Error(`missing ${id}`);
+        return found;
+      },
+      create: async (entry) => {
+        entries.set(entry.id, { id: entry.id, disabled: entry.disabled, options: { config: entry.config } });
+      },
+      update: async (id, patch) => {
+        const cur = entries.get(id);
+        const cfg = patch.config ?? cur.options.config;
+        const disabled = patch.disabled ?? cur.disabled;
+        entries.set(id, { id, disabled, options: { config: cfg } });
+        updates.push(structuredClone(cfg));
+      },
+    },
+  };
+  await provision(ctx, { entryPrefix: 'mcp' }, rec, new Map(), { startupTimeoutMs: 5000 });
+  await provision(ctx, { entryPrefix: 'mcp' }, rec, new Map(), {});
+  assert.equal(updates.length, 1);
+  assert.equal('startupTimeoutMs' in updates[0], false, 'subsequent provision without startupTimeoutMs must clear inherited value');
 });
