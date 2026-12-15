@@ -1,0 +1,144 @@
+name: DSH host and market monitoring
+
+on:
+  schedule:
+    - cron: '37 * * * *'
+  workflow_dispatch:
+  workflow_run:
+    workflows:
+      - Release
+      - CI
+      - DSH Market search rank
+      - DSH marketplace acceptance
+      - External directory sync
+      - Sync Registry product stats
+    types: [completed]
+  push:
+    branches: [main]
+    paths:
+      - package.json
+      - .github/workflows/dsh-monitor.yml
+      - scripts/check-dsh-hosts.mjs
+      - scripts/dsh-monitor.mjs
+      - scripts/check-market-visibility.mjs
+      - scripts/check-market-search-rank.mjs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dsh-host-and-market-monitor
+  queue: max
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'duhu2000/dsh-mcp-connector' && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.name == 'Release' ||
+       (github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        (github.event.workflow_run.event == 'schedule' || github.event.workflow_run.event == 'push')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      timing: ${{ steps.plan.outputs.timing }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/github-script@v8
+        id: plan
+        with:
+          script: |
+            const { pathToFileURL } = require('node:url')
+            const { planMonitor } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
+            const plan = await planMonitor({ github, repo: context.repo, event: context.eventName,
+              upstream: context.payload.workflow_run?.name })
+            core.info(JSON.stringify(plan))
+            core.setOutput('run', String(plan.run))
+            core.setOutput('timing', plan.timing)
+
+  hosts:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    outputs:
+      snapshot: ${{ steps.check.outputs.snapshot }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+      - name: Compare DSH channels with CI, checkout and published connector
+        id: check
+        run: npm run host:check
+
+  visibility:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    name: Default dsh-market search (DSH ${{ matrix.host }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [0.3.0-rc.1, 0.3.0-rc.2]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+      - name: Install tested DSH and pinned market backend in separate directories
+        run: |
+          npm install --prefix .host-runtime-fixture --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@${{ matrix.host }}
+          npm install --prefix .market-runtime --ignore-scripts --legacy-peer-deps --no-audit --no-fund dshmarket@1.88.2 react@18.3.1
+      - name: Get matching public search code from dsh-market v1.88.2
+        uses: actions/checkout@v7
+        with:
+          repository: dsh-market/dsh-market
+          ref: 57aca961c8ace7115f7913b8ae0e7a3aadd66c9d
+          path: .market-runtime/market-source
+          persist-credentials: false
+          sparse-checkout: src
+      - name: Check global and China catalogs using the default host filter
+        env:
+          DSH_SESSION_HOST_VERSION: ${{ matrix.host }}
+        run: npm run market:visibility
+
+  notify:
+    needs: [plan, hosts]
+    if: >-
+      always() && !cancelled() && github.repository == 'duhu2000/dsh-mcp-connector' &&
+      github.ref == 'refs/heads/main' && needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/github-script@v8
+        env:
+          HOST_SNAPSHOT: ${{ needs.hosts.outputs.snapshot }}
+          HOST_RESULT: ${{ needs.hosts.result }}
+          TIMING: ${{ needs.plan.outputs.timing }}
+        with:
+          script: |
+            const { pathToFileURL } = require('node:url')
+            const { reconcileHostAlert } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
+            const state = { snapshot: process.env.HOST_SNAPSHOT, timing: process.env.TIMING,
+              result: process.env.HOST_RESULT }
+            core.info(await reconcileHostAlert({ github, repo: context.repo, state, runId: context.runId }))
