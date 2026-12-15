@@ -397,3 +397,49 @@ test('窗口内用最新 revision 重新激活，刷新后新激活仍有效（#
   assert.equal(guard({ name: read, agent }), undefined);
   controller.dispose();
 });
+
+test('省略 ttlMinutes 或设为 0 时按当前会话常驻，超过 30 分钟也不会自动过期', () => {
+  const read = 'mcp__acme__read';
+  const write = 'mcp__acme__write';
+  const host = sessionHost([read, write]);
+  const agent = host.makeAgent('agent');
+  const record = { key: 'acme', name: 'Acme', serverName: 'acme', enabled: true, injectionMode: 'session' };
+  let clock = 1_000;
+  const controller = createSessionToolInjectionController(host.ctx, {
+    getRecords: () => [record],
+    now: () => clock,
+  });
+  controller.mountAgents(host.agentCtx);
+
+  const preview = controller.previewActivation(agent, {
+    connectionKey: 'acme', publicNames: [read],
+  });
+  assert.equal(preview.ttlMinutes, null);
+  assert.equal(preview.expiresAt, null);
+
+  const activated = controller.activate(agent, {
+    connectionKey: 'acme', publicNames: [read],
+    expectedRevision: preview.baseRevision, confirmed: true,
+  });
+  assert.equal(activated.active[0].expiresAt, null);
+
+  const zeroPreview = controller.previewActivation(agent, {
+    connectionKey: 'acme', publicNames: [write], ttlMinutes: 0,
+  });
+  assert.equal(zeroPreview.ttlMinutes, null);
+  assert.equal(zeroPreview.expiresAt, null);
+  controller.activate(agent, {
+    connectionKey: 'acme', publicNames: [write], ttlMinutes: 0,
+    expectedRevision: activated.revision, confirmed: true,
+  });
+
+  // 推进 4 小时，均不得自动过期
+  clock += 4 * 60 * 60_000;
+  controller.refresh();
+  const guard = [...host.guards][0];
+  assert.equal(guard({ name: read, agent }), undefined);
+  assert.equal(guard({ name: write, agent }), undefined);
+  assert.equal(controller.status(agent).activeCount, 2);
+  assert.deepEqual([...host.denied(agent)], []);
+  controller.dispose();
+});

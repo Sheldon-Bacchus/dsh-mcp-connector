@@ -475,3 +475,75 @@ test('面板语言注入：中英文均注入安全常量、非法值不产生�
   const headless = Buffer.from('<html><body>plain</body></html>');
   assert.equal(injectPanelLocale(headless, 'en'), headless);
 });
+
+test('slash-catalog 与 session-tool-grant/revoke 路由：鉴权、参数校验与委托闭环', async () => {
+  const wctx = makeWctx();
+  const granted = [];
+  const revoked = [];
+  const dispose = mountWebRoutes(wctx, api, {
+    logger: { warn() {} },
+    slashControl: {
+      slashCatalog: async (sessionId) => ({ ok: true, sessionId, groups: [], servers: [] }),
+      grantSessionTool: async ({ sessionId, connectionKey, publicName }) => {
+        granted.push({ sessionId, connectionKey, publicName });
+        return { ok: true, sessionId, connectionKey, publicName, nextRequestEffective: true };
+      },
+      revokeSessionTool: async ({ sessionId, connectionKey, publicName }) => {
+        revoked.push({ sessionId, connectionKey, publicName });
+        return { ok: true, sessionId, connectionKey, publicName, changed: true };
+      },
+    },
+  });
+  try {
+    const catRoute = wctx.routes.get('/mcp-connector/slash-catalog');
+    const grantRoute = wctx.routes.get('/mcp-connector/session-tool-grant');
+    const revokeRoute = wctx.routes.get('/mcp-connector/session-tool-revoke');
+    assert.ok(catRoute && grantRoute && revokeRoute);
+
+    // 跨站拒绝
+    const unauth = new FakeRes();
+    await catRoute.handler(fakeReq({
+      method: 'GET', url: '/mcp-connector/slash-catalog?sessionId=s1',
+      headers: { host: 'evil.example.com' },
+    }), unauth);
+    assert.equal(unauth.status, 403);
+
+    // 缺少 sessionId 返回 400
+    const missingSid = new FakeRes();
+    await catRoute.handler(fakeReq({
+      method: 'GET', url: '/mcp-connector/slash-catalog',
+      headers: { host: '127.0.0.1:62929' },
+    }), missingSid);
+    assert.equal(missingSid.status, 400);
+
+    // 正常 slash-catalog
+    const okCat = new FakeRes();
+    await catRoute.handler(fakeReq({
+      method: 'GET', url: '/mcp-connector/slash-catalog?sessionId=s1',
+      headers: { host: '127.0.0.1:62929' },
+    }), okCat);
+    assert.equal(okCat.status, 200);
+    assert.equal(JSON.parse(okCat.body).sessionId, 's1');
+
+    // grant & revoke
+    const okGrant = new FakeRes();
+    await grantRoute.handler(fakeReq({
+      method: 'POST', url: '/mcp-connector/session-tool-grant',
+      headers: { host: '127.0.0.1:62929', 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 's1', connectionKey: 'k1', publicName: 'mcp__s__t' }),
+    }), okGrant);
+    assert.equal(okGrant.status, 200);
+    assert.deepEqual(granted, [{ sessionId: 's1', connectionKey: 'k1', publicName: 'mcp__s__t' }]);
+
+    const okRevoke = new FakeRes();
+    await revokeRoute.handler(fakeReq({
+      method: 'POST', url: '/mcp-connector/session-tool-revoke',
+      headers: { host: '127.0.0.1:62929', 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 's1', connectionKey: 'k1', publicName: 'mcp__s__t' }),
+    }), okRevoke);
+    assert.equal(okRevoke.status, 200);
+    assert.deepEqual(revoked, [{ sessionId: 's1', connectionKey: 'k1', publicName: 'mcp__s__t' }]);
+  } finally {
+    dispose();
+  }
+});

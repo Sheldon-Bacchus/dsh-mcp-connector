@@ -394,4 +394,9 @@ test('session preview text retains exact activation arguments without inventing 
   const done = tool.output.render({ action: 'activate' }, { ok: true, message: 'done', detail: { activated: ['mcp__demo__read'], revision: 8 } })[0].text;
   assert.match(done, /不要再次 search/);
   assert.match(done, /revision=8/);
+  const statusText = tool.output.render({ action: 'status' }, { ok: true, message: 'status', detail: {
+    active: [{ publicName: 'mcp__demo__read', expiresAt: null }], revision: 8,
+  } })[0].text;
+  assert.match(statusText, /当前会话有效/);
+  assert.doesNotMatch(statusText, /1970-01-01/);
 });

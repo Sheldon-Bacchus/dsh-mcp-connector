@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createSessionToolInjectionController } from '../lib/session-injection.js';
-import { buildCategoryGroups, expandTargets, registerSlashMcp } from '../lib/slash-mcp.js';
+import { buildCategoryGroups, buildSlashCatalogPayload, expandTargets, mergeDomainGroups, registerSlashMcp } from '../lib/slash-mcp.js';
 import { createTranslator } from '../lib/i18n/index.js';
 import { EN_DICTIONARY } from '../lib/i18n/locales/en.js';
 
@@ -168,6 +168,7 @@ test('/mcp lists visible connections, activates by server or @category, respects
 
     const st = harness.sessionInjection.status(harness.agent);
     assert.deepEqual(st.active.map((x) => x.publicName).sort(), ['mcp__crm__read', 'mcp__docs__search']);
+    assert.deepEqual(st.active.map((x) => x.expiresAt), [null, null]);
 
     // 越界 / 停用 / 自动注入 目标分别按原有边界拒绝或跳过
     const edgeTargets = await harness.run('/mcp other_ws off_srv always_srv unknown_srv');
@@ -216,4 +217,62 @@ test('/mcp supports English locale and degrades cleanly when commands service is
   } finally {
     enHarness.dispose();
   }
+});
+
+test('mergeDomainGroups and buildSlashCatalogPayload sanitize credentials and expose session tool states', () => {
+  const records = [
+    {
+      key: 'conn_tmdb',
+      name: 'TMDB',
+      serverName: 'tmdb',
+      connectorId: '__json__',
+      transport: 'stdio',
+      command: 'python',
+      args: ['secret.py'],
+      env: { API_KEY: 'top-secret' },
+      enabled: true,
+      injectionMode: 'session',
+    },
+    {
+      key: 'conn_bio',
+      name: 'BioMCP',
+      serverName: 'biomcp',
+      connectorId: 'bio-id',
+      enabled: true,
+      injectionMode: 'always',
+    },
+  ];
+  const groups = mergeDomainGroups(records, [{ id: 'bio-id', category: '科研' }]);
+  assert.deepEqual(groups.map((g) => g.alias), ['@影视', '@科研']);
+
+  const payload = buildSlashCatalogPayload({
+    sessionId: 'sess_1',
+    workspaceId: 'ws_1',
+    records,
+    descriptors: [{ id: 'bio-id', category: '科研' }],
+    observedNames: ['mcp__tmdb__search', 'mcp__tmdb__detail', 'mcp__biomcp__get'],
+    cachedToolsByKey: new Map([['conn_tmdb', [{ name: 'search', description: '搜索电影' }]]]),
+    activeByPublicName: new Map([['mcp__tmdb__search', { publicName: 'mcp__tmdb__search', expiresAt: null }]]),
+    scopeBindingForKey: (key) => key === 'conn_tmdb'
+      ? { connectionKey: key, global: false, projects: ['ws_1'] }
+      : { connectionKey: key, global: true, projects: [] },
+    workspaceNames: new Map([['ws_1', '漫剧']]),
+    isToolAllowed: (name) => name !== 'mcp__tmdb__detail',
+  });
+
+  assert.equal(payload.ok, true);
+  assert.equal(payload.sessionId, 'sess_1');
+  assert.equal(payload.workspaceId, 'ws_1');
+  const serialized = JSON.stringify(payload);
+  assert.equal(serialized.includes('top-secret'), false);
+  assert.equal(serialized.includes('secret.py'), false);
+  assert.equal(payload.servers[0].activeToolCount, 1);
+  assert.equal(payload.servers[0].totalToolCount, 1);
+  assert.deepEqual(payload.servers[0].tools, [
+    { publicName: 'mcp__tmdb__search', toolName: 'search', description: '搜索电影', status: 'session_active' },
+  ]);
+  assert.deepEqual(payload.servers[0].domainGroups, ['@影视']);
+  assert.equal(payload.servers[0].scope.global, false);
+  assert.deepEqual(payload.servers[0].scope.projects, ['ws_1']);
+  assert.equal(payload.servers[1].tools[0].status, 'available');
 });
