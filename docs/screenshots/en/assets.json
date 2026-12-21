@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "capture": {
     "locale": "en",
-    "capturedOn": "2026-12-15",
-    "sourceVersion": "0.2.130",
+    "capturedOn": "2026-12-21",
+    "sourceVersion": "0.2.132",
     "sourceFingerprint": "6da4463a28a57b58090214312ac73d53a262f8e4332af4dc51453074f02dab57",
     "browserViewport": {
       "width": 1280,
@@ -17,63 +17,63 @@
   "screenshots": [
     {
       "path": "docs/screenshots/en/01-market-overview.jpg",
-      "sha256": "d8ff34a6b3582130bbc4fb5d52f617ef227cf8b13801d4845a86a8d8d5fe2a11",
+      "sha256": "294f15bb297fd5c0cebe30fdacf03f22f9410e76f4dedf9735e65379b2e05b79",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-15",
-      "sourceVersion": "0.2.130"
+      "capturedOn": "2026-12-21",
+      "sourceVersion": "0.2.132"
     },
     {
       "path": "docs/screenshots/en/02-connector-detail.jpg",
-      "sha256": "9f3427237d14d8a56f4ab0258d2a018374c726721c317b9404e90cf2e52af1b7",
+      "sha256": "dfab643457a4d2dd55d969f6e1682b71a65a573c0af516ce2a14fd8b35c24970",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-15",
-      "sourceVersion": "0.2.130"
+      "capturedOn": "2026-12-21",
+      "sourceVersion": "0.2.132"
     },
     {
       "path": "docs/screenshots/en/03-tool-discovery.jpg",
-      "sha256": "28604c8c5109ad611e1f2e37be7ea4d31a1ad15e9a9a39e401fbe1e55f73e864",
+      "sha256": "1bbfa69fcab22788610bc9bd59bf1e9395f301bc8b92c2728d3c7ec47fb1ebb1",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-15",
-      "sourceVersion": "0.2.130"
+      "capturedOn": "2026-12-21",
+      "sourceVersion": "0.2.132"
     },
     {
       "path": "docs/screenshots/en/04-json-import.jpg",
-      "sha256": "21c0e8944748b3fda55e132a5f8d5e11061ac65f2ad186c41692babed430e0fb",
+      "sha256": "c0748757a9f3c280a88109d36f59c95a747d19dd0890cbbc471031cdded8679e",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-15",
-      "sourceVersion": "0.2.130"
+      "capturedOn": "2026-12-21",
+      "sourceVersion": "0.2.132"
     },
     {
       "path": "docs/screenshots/en/05-unified-tool-search.png",
-      "sha256": "ec61c06d66a9766ff8d02857183232bc68e123aa6e70701e2cc6aecf7c2d228a",
+      "sha256": "3799ad17c687da4d3bc2745df92cb4d24f8096eefa4a7f8cfab21b5dcc544201",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-15",
-      "sourceVersion": "0.2.130"
+      "capturedOn": "2026-12-21",
+      "sourceVersion": "0.2.132"
     },
     {
       "path": "docs/screenshots/en/06-tool-parameters.png",
-      "sha256": "b959e9e5533b7090b717e6ca459daa4b281e1e37d97b899cb81f26e906c92a4a",
+      "sha256": "1276fd3deb8456500a6a93116b89210407848e5e91a5e2f81696bef846814beb",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-15",
-      "sourceVersion": "0.2.130"
+      "capturedOn": "2026-12-21",
+      "sourceVersion": "0.2.132"
     },
     {
       "path": "docs/screenshots/en/07-connection-diagnostics.png",
-      "sha256": "4acea148268aed96b8a8455f613b44ba522633ff681017e7013c6af64ef8a885",
+      "sha256": "b02f2b1a7f054a536d4516ef1a5c698151fb3988e6c3a5d28166634860384d16",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-15",
-      "sourceVersion": "0.2.130"
+      "capturedOn": "2026-12-21",
+      "sourceVersion": "0.2.132"
     },
     {
       "path": "docs/screenshots/en/08-ten-recommendations.jpg",
-      "sha256": "76fbb8748e55b76e764adc5c73cb5126a7a8128450024c9757d746ec9e111549",
+      "sha256": "3ac8f641a8219e8b390cc5b1264ba38011225400f3c56b43ebab3db50fe27a02",
       "width": 1280,
       "height": 1400,
       "browserViewport": {
@@ -81,17 +81,17 @@
         "height": 1400
       },
       "panelHeight": 1280,
-      "capturedOn": "2026-12-15",
-      "sourceVersion": "0.2.130"
+      "capturedOn": "2026-12-21",
+      "sourceVersion": "0.2.132"
     }
   ],
   "demo": {
     "path": "docs/screenshots/en/demo.gif",
-    "sha256": "8bd8c4e28845712f62905567695776e9d5df23dd9509ad4bbea5be7fa7458363",
+    "sha256": "4bda67c26be88034744bedd336470aff89f9dd7cadb54f7014d5bbd8f38a9543",
     "width": 960,
     "height": 540,
-    "capturedOn": "2026-12-15",
-    "sourceVersion": "0.2.130",
+    "capturedOn": "2026-12-21",
+    "sourceVersion": "0.2.132",
     "durationSeconds": 36
   }
 }

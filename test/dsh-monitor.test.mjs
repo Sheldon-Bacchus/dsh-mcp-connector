@@ -1,14 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import semver from 'semver';
 import { inspectHosts, rejects, runHostCheck, testedHosts, npmJson } from '../scripts/check-dsh-hosts.mjs';
-import { checkRegion, connectorEntry, searchSummary, marketVersion, marketObservation } from '../scripts/check-market-visibility.mjs';
+import {
+  checkRegion, connectorEntry, inspectMarket, marketObservation, marketVersion, searchSummary,
+} from '../scripts/check-market-visibility.mjs';
 
 const read = file => readFileSync(new URL('../' + file, import.meta.url), 'utf8');
 const candidate = JSON.parse(read('package.json'));
 const client = '@deepseek-ai/dsh-mcp-client';
 const latest = '0.3.0-rc.1';
-const next = '0.3.0-rc.2';
+const next = '0.3.0-rc.4';
+const untested = '0.3.0-rc.5';
 const alpha = '0.3.0-alpha.1';
 const previous = { ...candidate, version: '0.2.128', peerDependencies: { [client]: latest } };
 function registry(tags = {}, extra = []) {
@@ -66,7 +72,7 @@ test('promoting the tested alpha alerts without blocking the candidate', () => {
 });
 
 test('new alpha, next, latest and intermediate releases need review even inside the range', () => {
-  for (const tags of [{ alpha: '0.3.0-alpha.2' }, { next: '0.3.0-rc.3' }, { latest: '0.3.0' }]) {
+  for (const tags of [{ alpha: '0.3.0-alpha.2' }, { next: untested }, { latest: '0.3.0' }]) {
     const report = inspectHosts(registry(tags), candidate, candidate);
     assert.equal(report.candidateOk, false);
     assert.ok(report.results.some(r => r.review));
@@ -154,18 +160,80 @@ test('switching latest to a tested version alerts without blocking a compatible 
   const current = inspectHosts(registry({ latest: next }), candidate, candidate);
   assert.deepEqual(current.channelChanges, []);
   assert.equal(current.candidateOk, true);
+  assert.equal(current.publishedOk, true);
+  assert.deepEqual(current.results.find(r => r.version === next), {
+    version: next, channels: ['latest', 'next'], tested: true, local: [], live: [], review: false,
+  });
   const missing = registry({ latest: next });
   delete missing['dist-tags'].next;
   assert.deepEqual(inspectHosts(missing, candidate, candidate).channelChanges, [{ channel: 'next', from: next, to: null }]);
 });
 
+async function probeTags(t, tag, published = candidate, metadata = registry({ latest: next })) {
+  const dir = mkdtempSync(join(tmpdir(), 'connector-tags-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = { GITHUB_OUTPUT: join(dir, 'output'), GITHUB_STEP_SUMMARY: join(dir, 'summary') };
+  const request = async url => {
+    if (url === 'https://registry.npmjs.org/%40deepseek-ai%2Fdsh') {
+      return { ok: true, json: () => metadata };
+    }
+    if (url === 'https://registry.npmjs.org/dsh-mcp-connector/latest') return { ok: true, json: () => published };
+    assert.equal(url, 'https://registry.npmjs.org/dsh-mcp-connector/next');
+    if (typeof tag === 'number') return { ok: false, status: tag };
+    if (tag instanceof Error) throw tag;
+    return { ok: true, json: () => tag };
+  };
+  const code = await runHostCheck({ env, request });
+  const output = readFileSync(env.GITHUB_OUTPUT, 'utf8');
+  const [, snapshot, signal] = output.match(/^snapshot=(.+)\nsignal=([a-f0-9]{64})\n$/);
+  return { code, snapshot: JSON.parse(snapshot), signal, summary: readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8') };
+}
+
+test('a stale connector next is rejected even when latest admits both DSH channels', async t => {
+  const old = { ...candidate, version: '0.2.122', peerDependencies: { [client]: '^0.1.1-rc.2 || >=0.2.0-rc.1 <0.3.0-0' } };
+  const bad = await probeTags(t, old);
+  assert.equal(bad.code, 1);
+  assert.deepEqual(bad.snapshot.connectorNext, { version: old.version, rejected: testedHosts });
+  assert.deepEqual(bad.snapshot.live, []);
+  assert.match(bad.summary, /npm latest .*\| npm next 0\.2\.122/);
+  assert.match(bad.summary, /latest, next \| In matrix \| Admitted \| Admitted \| Rejected/);
+  for (const pkg of [candidate, { ...candidate, version: '0.3.0-beta.1' }]) {
+    const ok = await probeTags(t, pkg);
+    assert.equal(ok.code, 0);
+    assert.equal(ok.signal, bad.signal);
+    assert.deepEqual(ok.snapshot.connectorNext, { version: pkg.version, rejected: [] });
+  }
+  const latestOnly = await probeTags(t, candidate, old);
+  assert.equal(latestOnly.code, 1);
+  assert.deepEqual(latestOnly.snapshot.live, testedHosts);
+  assert.deepEqual(latestOnly.snapshot.connectorNext.rejected, []);
+  const newHost = await probeTags(t, old, candidate, registry({ latest: next }, [untested]));
+  assert.deepEqual(newHost.snapshot.review, [untested]);
+  assert.deepEqual(newHost.snapshot.connectorNext.rejected, [...testedHosts, untested]);
+});
+
+test('a missing, unreadable or malformed next never falls back to latest or echoes the response', async t => {
+  for (const data of [404, 503, new Error('private-detail'), null, { ...candidate, name: 'private-detail' }]) {
+    const result = await probeTags(t, data);
+    assert.equal(result.code, 1);
+    assert.deepEqual(result.snapshot.connectorNext, { error: data === 404 ? 'not-found' : 'unavailable' });
+    assert.match(result.summary, /Unknown/);
+    assert.doesNotMatch(result.summary + JSON.stringify(result.snapshot), /private-detail/);
+  }
+});
+
 test('candidate gate reads live DSH only and refuses an untested version or an unavailable registry', async () => {
-  const check = data => runHostCheck({ candidateOnly: true, request: async url => {
-    assert.equal(url, 'https://registry.npmjs.org/%40deepseek-ai%2Fdsh');
-    return { ok: true, json: async () => data };
-  } });
+  const check = async data => {
+    const calls = [];
+    const code = await runHostCheck({ candidateOnly: true, request: async url => {
+      calls.push(url);
+      return { ok: true, json: async () => data };
+    } });
+    assert.deepEqual(calls, ['https://registry.npmjs.org/%40deepseek-ai%2Fdsh']);
+    return code;
+  };
   assert.equal(await check(registry({ latest: next })), 0);
-  assert.equal(await check(registry({ next: '0.3.0-rc.3' })), 1);
+  assert.equal(await check(registry({ next: untested })), 1);
   await assert.rejects(check({}), /Invalid DSH/);
   await assert.rejects(runHostCheck({ candidateOnly: true, request: async () => ({ ok: false, status: 404 }) }), /404/);
   const release = read('.github/workflows/release.yml');
@@ -232,6 +300,75 @@ test('filtering the first page does not move the connector in from page two', as
   assert.equal(result.searches[1].live.status, 'outside-first-page');
   assert.equal(result.searches[1].live.rank, null);
   assert.equal(result.ok, false);
+});
+
+// The pinned search engine must keep checking the connector even if the
+// optional upstream version lookup fails or disagrees with the pin.
+function inspectSearch(market, upstream, published = entry) {
+  return inspectMarket({ host, market, candidate, request: async url => {
+    const payload = url.endsWith('/dshmarket/latest') ? upstream
+      : url.endsWith('/dsh-mcp-connector/latest') ? published : undefined;
+    if (!payload) throw new Error('Registry unavailable');
+    return { ok: true, json: async () => payload };
+  } });
+}
+
+const newerMarket = { name: 'dshmarket', version: semver.inc(marketVersion, 'patch') };
+
+test('market drift and an unavailable or malformed market tag are advisory for both regions', async () => {
+  for (const upstream of [newerMarket, null, { name: 'other', version: '2.0.0' },
+    { name: 'dshmarket', version: 'invalid' }]) {
+    const report = await inspectSearch(rankedMarket([]), upstream);
+    assert.equal(report.ok, true);
+    assert.equal(report.marketLatest, upstream === newerMarket ? newerMarket.version : null);
+    assert.ok(report.notice.includes(marketVersion));
+    assert.ok(report.notice.includes(upstream === newerMarket ? newerMarket.version : 'unavailable'));
+    const observation = marketObservation(report);
+    for (const region of ['global', 'china']) {
+      assert.deepEqual(observation[region], { complete: true, codes: [] });
+    }
+  }
+  const same = await inspectSearch(rankedMarket([]), { name: 'dshmarket', version: marketVersion });
+  assert.equal(same.notice, null);
+  assert.equal(same.ok, true);
+  await assert.rejects(inspectSearch(rankedMarket([]), newerMarket, null), /Registry unavailable/);
+  await assert.rejects(inspectSearch(rankedMarket([]), newerMarket, { name: 'wrong', version: '1.0.0' }), /npm/);
+});
+
+test('market drift does not suppress a live failure or turn an incomplete search green', async () => {
+  for (const [market, published, codes] of [
+    [fakeMarket(), candidate, ['stale', 'hidden']],
+    [rankedMarket([]), candidate, ['stale']],
+    [rankedMarket(['compatible', 'compatible', 'compatible']), entry, ['rank']],
+    [rankedMarket([], { exclude: '连接器' }), entry, ['absent']],
+    [rankedMarket([], { enabled: false }), entry, ['filter']],
+    [rankedMarket(['missing']), entry, []],
+  ]) {
+    const report = await inspectSearch(market, newerMarket, published);
+    assert.equal(report.ok, false);
+    assert.deepEqual(marketObservation(report).global, { complete: codes.length > 0, codes });
+  }
+  const market = rankedMarket([]);
+  const load = market.loadRegistry;
+  market.loadRegistry = region => region === 'china' ? Promise.reject(new Error('offline')) : load(region);
+  const report = await inspectSearch(market, newerMarket);
+  assert.equal(report.ok, false);
+  assert.deepEqual(marketObservation(report).global, { complete: true, codes: [] });
+  assert.deepEqual(marketObservation(report).china, { complete: false, codes: [] });
+});
+
+test('a hidden or unavailable candidate preview cannot override a healthy live search', async () => {
+  for (const status of ['hidden', 'unavailable']) {
+    const market = rankedMarket([]);
+    market.manifestFacts = () => {
+      if (status === 'unavailable') throw new Error('Invalid preview');
+      return { status: 'incompatible' };
+    };
+    const report = await inspectSearch(market, newerMarket);
+    assert.equal(report.ok, true);
+    assert.equal(report.results[0].simulated.status, status);
+    assert.deepEqual(marketObservation(report).global, { complete: true, codes: [] });
+  }
 });
 
 test('typed market result distinguishes a negative live search from incomplete transport or an uncertain rank', async () => {

@@ -1,6 +1,6 @@
 {
   "name": "dsh-mcp-connector",
-  "version": "0.2.130",
+  "version": "0.2.132",
   "description": "MCP Connector for DeepSeek Harness: a data marketplace connecting enterprise, financial, legal, patent and research data. Manage authorization, search tools and troubleshoot MCP connections. Supports OAuth, API keys and HTTP/stdio.",
   "type": "module",
   "main": "lib/index.js",
@@ -192,7 +192,7 @@
   },
   "dependencies": {
     "cross-spawn": "^7.0.6",
-    "undici": "^6.29.1",
+    "undici": "^6.29.2",
     "zod": "^4.6.6"
   },
   "devDependencies": {
