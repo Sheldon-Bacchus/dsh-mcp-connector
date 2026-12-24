@@ -122,7 +122,7 @@ function makePluginContext({ shared, loaderHooks, workspaces, withWeb = false } 
     await routes.get('/mcp-connector/api')(req, { writeHead() {}, end(body) { output = JSON.parse(body); } });
     return output;
   }
-  return { ctx, loader, tools, domain, tables, logs, disposers, webCall };
+  return { ctx, loader, tools, domain, tables, logs, disposers, webCall, routes };
 }
 
 function baseConfig(overrides = {}) {
@@ -3998,5 +3998,214 @@ test('HTTP market card binds both credentials, validates before request, and red
     const records = [...host.tables.get('connections').entries()].map(([, r]) => r);
     assert.equal(records[0].headers['X-Client-Secret'], 'synthetic-secret');
     assert.doesNotMatch(JSON.stringify({ result, catalog, status, logs: host.logs, backup: exportRedactedConnections(records) }), /synthetic-(id|secret)/);
+  } finally { for (const dispose of host.disposers.reverse()) await dispose(); }
+});
+
+test('session tools 撤销授权后遮罩安装失败时报告部分完成并保留状态', async (t) => {
+  const { ctx, tools, disposers } = makePluginContext({ withWeb: true });
+  t.after(async () => { for (const dispose of disposers.reverse()) await dispose(); });
+  let failRestriction = false;
+  const agent = { id: 'partial-agent', ctx: { tools: { restrict: () => {
+    if (failRestriction) throw new Error('synthetic restriction failure');
+    return () => {};
+  } } } };
+  tools.restrict = () => () => {};
+  const inject = ctx.inject;
+  ctx.inject = (deps, callback) => deps.includes('agents')
+    ? callback({ agents: { list: () => [agent] }, effect: ctx.effect }) : inject(deps, callback);
+  const { apply } = await import('../lib/index.js');
+  await apply(ctx, baseConfig());
+  const configured = await tools.defs.get('mcp_connector_configure').execute({ name: 'Demo', serverName: 'demo', transport: 'stdio', command: 'node', args: ['server.js'], injectionMode: 'session' });
+  assert.equal(configured.ok, true, configured.message);
+  tools.register({ name: 'mcp__demo__probe', parameters: { type: 'object' } });
+  const session = tools.defs.get('mcp_connector_session_tools');
+  const run = (args) => session.execute(args, { agent });
+  const target = { connectionKey: configured.detail.key, publicNames: ['mcp__demo__probe'] };
+  const preview = await run({ action: 'preview-activate', ...target });
+  assert.equal(preview.ok, true, preview.message);
+  const activated = await run({ action: 'activate', ...target, expectedRevision: preview.detail.baseRevision, confirmed: true });
+  assert.equal(activated.ok, true, activated.message);
+  failRestriction = true;
+  const revoked = await run({ action: 'deactivate', expectedRevision: activated.detail.revision });
+  assert.equal(revoked.ok, false);
+  assert.equal(revoked.detail.changed, true);
+  assert.equal(revoked.detail.partial, true);
+  assert.equal(revoked.detail.activeCount, 0);
+  assert.equal(revoked.detail.revision, activated.detail.revision + 1);
+  assert.match(revoked.message, /执行授权已撤销.*schema 遮罩尚未同步/);
+  const status = await run({ action: 'status' });
+  assert.equal(status.ok, false);
+  assert.match(status.message, /schema 遮罩尚未同步/);
+  assert.doesNotMatch(status.message, /当前会话已激活/);
+});
+
+test('slash-catalog/grant/revoke 路由按真实会话隔离、校验工具归属且单工具撤销不影响其它授权', async () => {
+  const workspace = { id: 'workspace-1', title: 'W1', path: process.cwd(), sessionIds: ['sess-a', 'sess-b', 'sess-uninitialized'] };
+  const host = makePluginContext({ withWeb: true, workspaces: [workspace] });
+  const layers = new Map();
+  let failRestriction = false;
+  const makeAgent = (id) => ({
+    id,
+    ctx: { tools: { restrict({ deny } = {}) {
+      if (failRestriction && id === 'sess-a') throw new Error('test restriction failure');
+      const set = layers.get(id) ?? new Set();
+      layers.set(id, set);
+      const layer = new Set(deny ?? []);
+      set.add(layer);
+      return () => set.delete(layer);
+    } } },
+  });
+  const agentA = makeAgent('sess-a');
+  const agentB = makeAgent('sess-b');
+  const agents = new Map([[agentA.id, agentA], [agentB.id, agentB]]);
+  const agentCtx = {
+    agents: { get: (id) => agents.get(id) ?? null, list: () => [...agents.values()] },
+    effect: host.ctx.effect,
+    on: () => () => {},
+  };
+  const inject = host.ctx.inject;
+  host.ctx.inject = (dependencies, callback) => {
+    if (dependencies.includes('agents')) return callback(agentCtx);
+    return inject(dependencies, callback);
+  };
+  host.tools.restrict = () => () => {};
+  const { apply } = await import('../lib/index.js');
+  const call = async (path, method, url, payload) => {
+    let status = 0;
+    let body = '';
+    const req = {
+      method, url,
+      headers: { host: '127.0.0.1', origin: 'http://127.0.0.1' },
+      socket: { remoteAddress: '127.0.0.1' },
+      async *[Symbol.asyncIterator]() { if (payload !== undefined) yield Buffer.from(JSON.stringify(payload)); },
+    };
+    await host.routes.get(path)(req, {
+      writeHead(code) { status = code; },
+      end(chunk) { body = chunk ? String(chunk) : ''; },
+    });
+    return { status, json: body ? JSON.parse(body) : null };
+  };
+  const catalog = (sessionId) => call('/mcp-connector/slash-catalog', 'GET', `/mcp-connector/slash-catalog?sessionId=${sessionId}`);
+  const grant = (sessionId, connectionKey, publicName) => call('/mcp-connector/session-tool-grant', 'POST', '/mcp-connector/session-tool-grant', { sessionId, connectionKey, publicName });
+  const revoke = (sessionId, connectionKey, publicName) => call('/mcp-connector/session-tool-revoke', 'POST', '/mcp-connector/session-tool-revoke', { sessionId, connectionKey, publicName });
+  const statusOf = (response, publicName) => {
+    const server = response.json.servers.find((item) => item.serverName === 'demo');
+    return server?.tools.find((tool) => tool.publicName === publicName);
+  };
+  try {
+    await apply(host.ctx, baseConfig());
+    const execute = (name, input = {}) => host.tools.defs.get('mcp_connector_' + name).execute(input);
+    const demo = await execute('configure', { name: 'Demo', serverName: 'demo', transport: 'stdio', command: 'node', args: ['server.js'], injectionMode: 'session' });
+    assert.equal(demo.ok, true, demo.message);
+    const other = await execute('configure', { name: 'Other', serverName: 'other', transport: 'stdio', command: 'node', args: ['server.js'], injectionMode: 'session' });
+    assert.equal(other.ok, true, other.message);
+    for (const name of ['mcp__demo__alpha', 'mcp__demo__beta', 'mcp__other__gamma']) {
+      host.tools.defs.set(name, { name, description: '', parameters: {} });
+    }
+    const demoKey = demo.detail.key;
+    const otherKey = other.detail.key;
+    assert.ok(host.routes.get('/mcp-connector/slash-catalog'));
+    assert.ok(host.routes.get('/mcp-connector/session-tool-grant'));
+    assert.ok(host.routes.get('/mcp-connector/session-tool-revoke'));
+
+    const noAgent = await catalog('sess-uninitialized');
+    assert.equal(noAgent.status, 409);
+    assert.match(noAgent.json.error, /会话尚未初始化/);
+    assert.equal(noAgent.json.statusUnavailable, true);
+    assert.equal(noAgent.json.servers.find((item) => item.serverName === 'demo').activeToolCount, null);
+    assert.equal(statusOf(noAgent, 'mcp__demo__alpha')?.status, 'unavailable');
+    assert.equal((await grant('sess-uninitialized', demoKey, 'mcp__demo__alpha')).status, 409);
+
+    // 会话隔离：给 sess-a 单工具授权后，只影响 sess-a 目录中的该工具
+    const granted = await grant('sess-a', demoKey, 'mcp__demo__alpha');
+    assert.equal(granted.status, 200, JSON.stringify(granted.json));
+    assert.equal(granted.json.ok, true);
+    assert.equal(granted.json.nextRequestEffective, true);
+    const catA = await catalog('sess-a');
+    assert.equal(catA.status, 200);
+    assert.equal(catA.json.sessionId, 'sess-a');
+    assert.equal(statusOf(catA, 'mcp__demo__alpha')?.status, 'session_ttl');
+    assert.equal(statusOf(catA, 'mcp__demo__beta')?.status, 'enableable');
+    const catB = await catalog('sess-b');
+    assert.equal(catB.status, 200);
+    assert.equal(statusOf(catB, 'mcp__demo__alpha')?.status, 'enableable');
+    assert.equal(statusOf(catB, 'mcp__demo__beta')?.status, 'enableable');
+
+    // 工具不属于指定连接时：grant 不得误走 alreadyActive，revoke 不得按 publicName 绕开 connectionKey 删除
+    const wrongGrant = await grant('sess-a', otherKey, 'mcp__demo__alpha');
+    assert.equal(wrongGrant.status, 400);
+    assert.match(wrongGrant.json.error, /不属于连接/);
+    const wrongRevoke = await revoke('sess-a', otherKey, 'mcp__demo__alpha');
+    assert.equal(wrongRevoke.status, 400);
+    assert.match(wrongRevoke.json.error, /不属于连接/);
+    assert.equal(statusOf(await catalog('sess-a'), 'mcp__demo__alpha')?.status, 'session_ttl', '错误连接的撤销不得移除 sess-a 的授权');
+
+    // 另一会话给不同工具授权，撤销 sess-a 的单工具不影响 sess-b
+    assert.equal((await grant('sess-b', demoKey, 'mcp__demo__beta')).json.ok, true);
+    const again = await grant('sess-b', demoKey, 'mcp__demo__beta');
+    assert.equal(again.status, 200);
+    assert.equal(again.json.alreadyActive, true);
+    const revoked = await revoke('sess-a', demoKey, 'mcp__demo__alpha');
+    assert.equal(revoked.status, 200);
+    assert.equal(revoked.json.changed, true);
+    const catAAfter = await catalog('sess-a');
+    assert.equal(statusOf(catAAfter, 'mcp__demo__alpha')?.status, 'enableable');
+    assert.equal(statusOf(catAAfter, 'mcp__demo__beta')?.status, 'enableable');
+    const catBAfter = await catalog('sess-b');
+    assert.equal(statusOf(catBAfter, 'mcp__demo__alpha')?.status, 'enableable');
+    assert.equal(statusOf(catBAfter, 'mcp__demo__beta')?.status, 'session_ttl');
+
+    // 同会话多工具：授权 beta 后撤销 alpha，只移除 alpha
+    assert.equal((await grant('sess-a', demoKey, 'mcp__demo__alpha')).json.ok, true);
+    assert.equal((await grant('sess-a', demoKey, 'mcp__demo__beta')).json.ok, true);
+    const one = await revoke('sess-a', demoKey, 'mcp__demo__alpha');
+    assert.equal(one.json.changed, true);
+    const catASingle = await catalog('sess-a');
+    assert.equal(statusOf(catASingle, 'mcp__demo__alpha')?.status, 'enableable');
+    assert.equal(statusOf(catASingle, 'mcp__demo__beta')?.status, 'session_ttl');
+    assert.equal(catASingle.json.servers.find((item) => item.serverName === 'demo').activeToolCount, 1);
+    assert.equal(catASingle.json.partial, false);
+    assert.equal(catASingle.json.maskSynchronized, true);
+
+    // 撤销记录已更新，但遮罩安装失败：必须返回部分完成，目录也要暴露该状态。
+    failRestriction = true;
+    const partialRevoke = await revoke('sess-a', demoKey, 'mcp__demo__beta');
+    assert.equal(partialRevoke.status, 409);
+    assert.equal(partialRevoke.json.ok, false);
+    assert.match(partialRevoke.json.error, /执行授权已撤销.*请勿重复/);
+    assert.equal(partialRevoke.json.changed, true);
+    assert.equal(partialRevoke.json.detail.changed, true);
+    assert.equal(partialRevoke.json.partial, true);
+    assert.equal(partialRevoke.json.maskSynchronized, false);
+    const partialCatalog = await catalog('sess-a');
+    assert.equal(partialCatalog.status, 409);
+    assert.equal(partialCatalog.json.ok, false);
+    assert.match(partialCatalog.json.error, /请勿重复/);
+    assert.ok(Array.isArray(partialCatalog.json.servers));
+    assert.equal(partialCatalog.json.detail.partial, true);
+    assert.equal(partialCatalog.json.partial, true);
+    assert.equal(partialCatalog.json.maskSynchronized, false);
+    assert.equal(partialCatalog.json.servers.find((item) => item.serverName === 'demo').activeToolCount, null);
+    assert.equal(statusOf(partialCatalog, 'mcp__demo__alpha')?.status, 'unavailable');
+    const partialGrant = await grant('sess-a', demoKey, 'mcp__demo__alpha');
+    assert.equal(partialGrant.status, 409);
+    assert.equal(partialGrant.json.ok, false);
+    assert.match(partialGrant.json.error, /已更新.*请勿重复/);
+    assert.deepEqual(partialGrant.json.activated, ['mcp__demo__alpha']);
+    assert.deepEqual(partialGrant.json.detail.activated, ['mcp__demo__alpha']);
+    assert.equal(partialGrant.json.partial, true);
+    assert.equal(partialGrant.json.nextRequestEffective, false);
+    assert.equal(partialGrant.json.maskSynchronized, false);
+    const partialWithActivation = await catalog('sess-a');
+    assert.equal(partialWithActivation.status, 409);
+    assert.equal(statusOf(partialWithActivation, 'mcp__demo__alpha')?.status, 'unavailable');
+    assert.equal(partialWithActivation.json.servers.find((item) => item.serverName === 'demo').activeToolCount, null);
+    const partialAgain = await grant('sess-a', demoKey, 'mcp__demo__alpha');
+    assert.equal(partialAgain.status, 409);
+    assert.equal(partialAgain.json.ok, false);
+    assert.match(partialAgain.json.error, /请勿重复/);
+    assert.equal(partialAgain.json.alreadyActive, true);
+    assert.equal(partialAgain.json.partial, true);
+    failRestriction = false;
   } finally { for (const dispose of host.disposers.reverse()) await dispose(); }
 });

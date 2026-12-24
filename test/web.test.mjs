@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { runInNewContext } from 'node:vm';
 import { mountWebRoutes, isTrustedWebRequest, resolveUiFile, splitUiPath, buildCsp, normalizeFrameAncestors, injectPanelLocale } from '../lib/web.js';
 import { StatusEventHub } from '../lib/status-events.js';
 
@@ -81,6 +83,90 @@ const api = {
 };
 
 /* ───────────────────────── 测试 ───────────────────────── */
+
+test('smart Host diagnostic is read-only and uses the existing authenticated API fence', async () => {
+  const wctx = makeWctx();
+  let calls = 0;
+  mountWebRoutes(wctx, { smartHostDiagnostic: async () => {
+    calls++;
+    return { ok: true, detail: { code: 'SMART_HOST_VERSION_UNVERIFIED' } };
+  } }, { logger: { warn() {} } });
+  const route = wctx.routes.get('/mcp-connector/api');
+  const body = JSON.stringify({ method: 'smartHostDiagnostic', params: {} });
+  const denied = new FakeRes();
+  await route.handler(fakeReq({ method: 'POST', url: '/mcp-connector/api',
+    headers: { host: '127.0.0.1:62929', origin: 'http://evil.example' }, body }), denied);
+  assert.equal(denied.status, 403);
+  assert.equal(calls, 0);
+  const allowed = new FakeRes();
+  await route.handler(fakeReq({ method: 'POST', url: '/mcp-connector/api',
+    headers: { host: '127.0.0.1:62929', origin: 'http://127.0.0.1:62929' }, body }), allowed);
+  assert.equal(allowed.status, 200);
+  assert.deepEqual(JSON.parse(allowed.body), { ok: true, detail: { code: 'SMART_HOST_VERSION_UNVERIFIED' } });
+  assert.equal(calls, 1);
+});
+
+test('smart control UI schedules single-flight probes across page lifecycle', async () => {
+  const html = (await readFile(new URL('../ui/index.html', import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
+  const renderStart = html.indexOf('  let smartControlState =');
+  const renderEnd = html.indexOf('  function syncLanguageButtons()', renderStart);
+  const probeStart = html.indexOf('  let smartProbeSequence =');
+  const probeEnd = html.indexOf("  $('#first-use')", probeStart);
+  assert.ok(renderStart >= 0 && renderEnd > renderStart && probeStart >= 0 && probeEnd > probeStart);
+  let writes = 0, text = '';
+  const status = { hidden: true, get textContent() { return text; }, set textContent(value) { writes++; text = value; } };
+  const nodes = { '#smart-control-status': status, '#smart-control-link': {} };
+  let response = { ok: false }, diagnostic = { ok: true, detail: { code: 'SMART_HOST_PENDING' } };
+  const timers = new Map(), handlers = {};
+  let timerId = 0, fetchCount = 0;
+  const context = { $: (selector) => nodes[selector], ACTIVE_LOCALE: 'en',
+    fetch: async () => { fetchCount++; return response; }, call: async () => diagnostic, AbortController,
+    setTimeout: (fn, delay) => { const id = ++timerId; timers.set(id, { fn, delay }); return id; },
+    clearTimeout: (id) => timers.delete(id), document: { hidden: false },
+    window: { addEventListener: (name, fn) => { handlers[name] = fn; } } };
+  const api = runInNewContext(html.slice(renderStart, renderEnd) + html.slice(probeStart, probeEnd)
+    + '\n({ renderSmartControl })', context);
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  async function tick(delay) {
+    const item = [...timers].find(([, value]) => value.delay === delay);
+    assert.ok(item, `missing ${delay}ms timer`);
+    timers.delete(item[0]); item[1].fn(); await flush();
+  }
+  await tick(0);
+  assert.match(nodes['#smart-control-status'].textContent, /not yet known/);
+  const firstWrites = writes;
+  await tick(10000);
+  assert.equal(writes, firstWrites, 'unchanged live-region text must not be written again');
+  response = { ok: true, json: async () => ({ enabled: true }) };
+  await tick(10000);
+  assert.equal(nodes['#smart-control-link'].hidden, false);
+  response = { ok: false }; diagnostic = { ok: true, detail: { code: 'SMART_HOST_VERSION_UNVERIFIED' } };
+  await tick(10000);
+  assert.equal(nodes['#smart-control-link'].hidden, true);
+  assert.match(nodes['#smart-control-status'].textContent, /not verified/);
+  context.ACTIVE_LOCALE = 'zh-CN'; api.renderSmartControl();
+  assert.match(nodes['#smart-control-status'].textContent, /尚未验证/);
+  context.ACTIVE_LOCALE = 'en'; diagnostic = { ok: false };
+  await tick(10000);
+  assert.match(nodes['#smart-control-status'].textContent, /network or sign-in/);
+  let resolveOld;
+  context.fetch = () => { fetchCount++; return new Promise((resolve) => { resolveOld = resolve; }); };
+  await tick(10000);
+  const count = fetchCount;
+  assert.equal([...timers.values()].some((timer) => timer.delay === 10000), false, 'slow probe must not schedule another probe');
+  handlers.pagehide(); handlers.pageshow(); handlers.pageshow();
+  assert.equal(fetchCount, count, 'pageshow must not start a concurrent probe');
+  context.fetch = async () => ({ ok: true, json: async () => ({ enabled: true }) });
+  resolveOld({ ok: false }); await flush();
+  assert.match(nodes['#smart-control-status'].textContent, /network or sign-in/, 'pre-pagehide result is stale');
+  await tick(0);
+  assert.equal(nodes['#smart-control-link'].hidden, false);
+  assert.equal(nodes['#smart-control-status'].hidden, true);
+  handlers.pagehide();
+  assert.equal(timers.size, 0);
+  handlers.pageshow(); await tick(0);
+  assert.equal(nodes['#smart-control-link'].hidden, false);
+});
 
 test('仅开放本机统计 API，已撤回社区统计 API 不可调用', async () => {
   const wctx = makeWctx();
@@ -474,4 +560,76 @@ test('面板语言注入：中英文均注入安全常量、非法值不产生�
   // 没有 </head> 时原样返回，面板回退到 <html lang>。
   const headless = Buffer.from('<html><body>plain</body></html>');
   assert.equal(injectPanelLocale(headless, 'en'), headless);
+});
+
+test('slash-catalog 与 session-tool-grant/revoke 路由：鉴权、参数校验与委托闭环', async () => {
+  const wctx = makeWctx();
+  const granted = [];
+  const revoked = [];
+  const dispose = mountWebRoutes(wctx, api, {
+    logger: { warn() {} },
+    slashControl: {
+      slashCatalog: async (sessionId) => ({ ok: true, sessionId, groups: [], servers: [] }),
+      grantSessionTool: async ({ sessionId, connectionKey, publicName }) => {
+        granted.push({ sessionId, connectionKey, publicName });
+        return { ok: true, sessionId, connectionKey, publicName, nextRequestEffective: true };
+      },
+      revokeSessionTool: async ({ sessionId, connectionKey, publicName }) => {
+        revoked.push({ sessionId, connectionKey, publicName });
+        return { ok: true, sessionId, connectionKey, publicName, changed: true };
+      },
+    },
+  });
+  try {
+    const catRoute = wctx.routes.get('/mcp-connector/slash-catalog');
+    const grantRoute = wctx.routes.get('/mcp-connector/session-tool-grant');
+    const revokeRoute = wctx.routes.get('/mcp-connector/session-tool-revoke');
+    assert.ok(catRoute && grantRoute && revokeRoute);
+
+    // 跨站拒绝
+    const unauth = new FakeRes();
+    await catRoute.handler(fakeReq({
+      method: 'GET', url: '/mcp-connector/slash-catalog?sessionId=s1',
+      headers: { host: 'evil.example.com' },
+    }), unauth);
+    assert.equal(unauth.status, 403);
+
+    // 缺少 sessionId 返回 400
+    const missingSid = new FakeRes();
+    await catRoute.handler(fakeReq({
+      method: 'GET', url: '/mcp-connector/slash-catalog',
+      headers: { host: '127.0.0.1:62929' },
+    }), missingSid);
+    assert.equal(missingSid.status, 400);
+
+    // 正常 slash-catalog
+    const okCat = new FakeRes();
+    await catRoute.handler(fakeReq({
+      method: 'GET', url: '/mcp-connector/slash-catalog?sessionId=s1',
+      headers: { host: '127.0.0.1:62929' },
+    }), okCat);
+    assert.equal(okCat.status, 200);
+    assert.equal(JSON.parse(okCat.body).sessionId, 's1');
+
+    // grant & revoke
+    const okGrant = new FakeRes();
+    await grantRoute.handler(fakeReq({
+      method: 'POST', url: '/mcp-connector/session-tool-grant',
+      headers: { host: '127.0.0.1:62929', 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 's1', connectionKey: 'k1', publicName: 'mcp__s__t' }),
+    }), okGrant);
+    assert.equal(okGrant.status, 200);
+    assert.deepEqual(granted, [{ sessionId: 's1', connectionKey: 'k1', publicName: 'mcp__s__t' }]);
+
+    const okRevoke = new FakeRes();
+    await revokeRoute.handler(fakeReq({
+      method: 'POST', url: '/mcp-connector/session-tool-revoke',
+      headers: { host: '127.0.0.1:62929', 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 's1', connectionKey: 'k1', publicName: 'mcp__s__t' }),
+    }), okRevoke);
+    assert.equal(okRevoke.status, 200);
+    assert.deepEqual(revoked, [{ sessionId: 's1', connectionKey: 'k1', publicName: 'mcp__s__t' }]);
+  } finally {
+    dispose();
+  }
 });

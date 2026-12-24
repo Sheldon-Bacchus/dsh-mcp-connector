@@ -394,4 +394,8 @@ test('session preview text retains exact activation arguments without inventing 
   const done = tool.output.render({ action: 'activate' }, { ok: true, message: 'done', detail: { activated: ['mcp__demo__read'], revision: 8 } })[0].text;
   assert.match(done, /不要再次 search/);
   assert.match(done, /revision=8/);
+  const partial = tool.output.render({ action: 'activate' }, { ok: false, message: '记录已更新', detail: { partial: true, mutationRevision: 9, nextInferenceBoundary: true } })[0].text;
+  assert.match(partial, /部分完成/);
+  assert.match(partial, /mutationRevision=9/);
+  assert.doesNotMatch(partial, /本次操作失败|可见性从下一次模型推理边界生效|激活已完成/);
 });

@@ -20,6 +20,7 @@ const installed = catalog.map(item => ({ key: item.id, name: item.name, serverNa
 const connection = { connectionKey: 'fixture', connectionName: 'Fixture', connectorName: 'Fixture', serverName: 'fixture-server', status: 'success', toolCount: 40 };
 const responses = {
   catalog: { items: catalog }, status: { items: installed, scope: { revision: 0 } }, migrationPreview: { pendingCount: 0 },
+  smartHostDiagnostic: { code: 'SMART_HOST_PENDING' },
   toolExplorer: { connections: [connection], selectedConnections: [connection], total: 40, scopeLabel: 'Fixture',
     items: Array.from({ length: 20 }, (_, i) => ({ name: `fixture_tool_${i}`, title: `Fixture ${i}`, connection, serverName: 'fixture-server' })) },
 };

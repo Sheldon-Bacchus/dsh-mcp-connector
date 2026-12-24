@@ -137,7 +137,7 @@ test('invalid streams, redirects, absent endpoints and oversized events fail clo
   await assert.rejects(session.start(), /timeout/);
 });
 
-test('host subprocess forwards initialize, discovery, tool calls and notifications without replay or credential logs', async t => {
+test('host subprocess forwards initialize, discovery, tool calls and notifications without replay or credential logs', { timeout: 10000 }, async t => {
   const f = await fixture(t);
   const config = buildEntryConfig({ transport: 'sse', url: f.url, headers: { apiKey: fakeKey }, serverName: 'fixture' }, new Map());
   const child = spawn(config.command, config.args, { env: { ...process.env, ...config.env, HTTP_PROXY: '', HTTPS_PROXY: '', ALL_PROXY: '', http_proxy: '', https_proxy: '', all_proxy: '', NO_PROXY: '*' }, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -165,7 +165,7 @@ test('host subprocess forwards initialize, discovery, tool calls and notificatio
   const exit = once(child, 'exit');
   child.stdin.end();
   const [code] = await exit;
-  assert.equal(code, 0);
+  assert.equal(code, 0, stderr);
 });
 
 
@@ -193,4 +193,91 @@ test('validation timeout cancels an SSE stream before sending any RPC', async ()
   assert.equal(result.kind, 'timeout');
   assert.equal(calls, 1);
   assert.equal(cancelled, true);
+});
+
+for (const mode of ['SIGTERM', 'SIGINT', 'bad-input']) {
+  test(`bridge shutdown ${mode}`, { timeout: 10000 }, async t => {
+    const f = await fixture(t);
+    const config = buildEntryConfig({ transport: 'sse', url: f.url, headers: { apiKey: fakeKey } }, new Map());
+    const bridgeUrl = new URL('../lib/legacy-sse-bridge.js', import.meta.url).href;
+    const wrapper = `await import(${JSON.stringify(bridgeUrl)}); process.on('message', m => process.emit(m));`;
+    const child = spawn(config.command, ['--input-type=module', '-e', wrapper], { env: { ...process.env, ...config.env, HTTP_PROXY: '', HTTPS_PROXY: '', ALL_PROXY: '', http_proxy: '', https_proxy: '', all_proxy: '', NO_PROXY: '*' }, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] });
+    t.after(() => child.kill());
+    let stdout = '', stderr = '';
+    child.stdout.on('data', data => { stdout += data; });
+    child.stderr.on('data', data => { stderr += data; });
+    child.stdin.write(JSON.stringify(initialize) + '\n');
+    const deadline = Date.now() + 5000;
+    while (!stdout.includes('"id":1')) { if (Date.now() > deadline) throw new Error('timeout ' + stderr); await new Promise(r => setTimeout(r, 10)); }
+    const exit = once(child, 'exit');
+    if (mode === 'bad-input') child.stdin.write('not-json\n');
+    else child.send(mode);
+    child.disconnect();
+    const [code] = await exit;
+    assert.equal(code, mode === 'bad-input' ? 1 : 0, stderr);
+    assert.ok(!stderr.includes(fakeKey));
+  });
+}
+
+for (const mode of ['reject', 'throw']) {
+  test(`bridge shutdown destroy ${mode} reports failure and flushes output`, { timeout: 6000 }, async t => {
+    const f = await fixture(t);
+    const config = buildEntryConfig({ transport: 'sse', url: f.url, headers: { apiKey: fakeKey } }, new Map());
+    const bridgeUrl = new URL('../lib/legacy-sse-bridge.js', import.meta.url).href;
+    const stub = mode === 'reject' ? `Promise.reject(new Error('injected'))` : `{ throw new Error('injected'); }`;
+    const wrapper = `import { EnvHttpProxyAgent } from 'undici'; EnvHttpProxyAgent.prototype.destroy = () => ${stub}; await import(${JSON.stringify(bridgeUrl)}); process.stdout.write('X'.repeat(524288)+'\\n');`;
+    const child = spawn(config.command, ['--input-type=module', '-e', wrapper], { cwd: new URL('..', import.meta.url), env: { ...process.env, ...config.env }, stdio: ['pipe', 'pipe', 'pipe'] });
+    t.after(() => child.kill());
+    let stdout = '', stderr = '';
+    child.stdout.on('data', data => { stdout += data; });
+    child.stderr.on('data', data => { stderr += data; });
+    const exit = once(child, 'close');
+    child.stdin.end();
+    const [code] = await exit;
+    assert.equal(code, 1, stderr);
+    assert.equal(stdout, 'X'.repeat(524288) + '\n');
+    assert.ok(!stderr.includes('injected'));
+  });
+}
+
+test('pending destroy does not force exit with a live handle', { timeout: 7000 }, async t => {
+  const f = await fixture(t);
+  const config = buildEntryConfig({ transport: 'sse', url: f.url, headers: { apiKey: fakeKey } }, new Map());
+  const bridgeUrl = new URL('../lib/legacy-sse-bridge.js', import.meta.url).href;
+  const wrapper = `import { EnvHttpProxyAgent } from 'undici'; EnvHttpProxyAgent.prototype.destroy = () => new Promise(() => {}); const h = setInterval(() => {}, 1000); setTimeout(() => clearInterval(h), 2800); await import(${JSON.stringify(bridgeUrl)}); process.stdout.write('Z'.repeat(524288)+'\\n');`;
+  const child = spawn(config.command, ['--input-type=module', '-e', wrapper], { cwd: new URL('..', import.meta.url), env: { ...process.env, ...config.env }, stdio: ['pipe', 'pipe', 'pipe'] });
+  t.after(() => child.kill());
+  let output = '', exited = false;
+  child.stdout.on('data', data => { output += data; });
+  child.stderr.resume();
+  child.on('exit', () => { exited = true; });
+  const close = once(child, 'close');
+  child.stdin.end();
+  await new Promise(resolve => setTimeout(resolve, 2400));
+  assert.equal(exited, false);
+  const [code] = await close;
+  assert.equal(code, 0);
+  assert.equal(output, 'Z'.repeat(524288) + '\n');
+});
+
+test('settled destroy does not force exit while stdout is backpressured and a handle remains', { timeout: 7000 }, async t => {
+  const f = await fixture(t);
+  const config = buildEntryConfig({ transport: 'sse', url: f.url, headers: { apiKey: fakeKey } }, new Map());
+  const bridgeUrl = new URL('../lib/legacy-sse-bridge.js', import.meta.url).href;
+  const wrapper = `import { EnvHttpProxyAgent } from 'undici'; EnvHttpProxyAgent.prototype.destroy = () => Promise.resolve(); const h = setInterval(() => {}, 1000); setTimeout(() => clearInterval(h), 2800); await import(${JSON.stringify(bridgeUrl)}); process.stdout.write('Y'.repeat(524288)+'\\n');`;
+  const child = spawn(config.command, ['--input-type=module', '-e', wrapper], { cwd: new URL('..', import.meta.url), env: { ...process.env, ...config.env }, stdio: ['pipe', 'pipe', 'pipe'] });
+  t.after(() => child.kill());
+  let output = '', stderr = '', exited = false;
+  child.stdout.pause();
+  child.stderr.on('data', data => { stderr += data; });
+  child.on('exit', () => { exited = true; });
+  const close = once(child, 'close');
+  child.stdin.end();
+  await new Promise(resolve => setTimeout(resolve, 2400));
+  assert.equal(exited, false, stderr);
+  child.stdout.on('data', data => { output += data; });
+  child.stdout.resume();
+  const [code] = await close;
+  assert.equal(code, 0, stderr);
+  assert.equal(output, 'Y'.repeat(524288) + '\n');
 });

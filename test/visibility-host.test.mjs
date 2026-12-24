@@ -27,7 +27,8 @@ for (const delivery of ['native', 'microtask', 'immediate']) {
     const root = new host.Context();
     // Prompt assembly is out of scope; registry, schema cloning, restrictions,
     // scope ownership and the native event emitter are the real Host runtime.
-    root.provide('systemPrompt', { tools() {} });
+    let assembleTools;
+    root.provide('systemPrompt', { tools(fn) { assembleTools = fn; } });
     root.plugin(host.ToolRuntime);
     try {
       await new Promise((resolve, reject) => root.plugin({
@@ -38,6 +39,16 @@ for (const delivery of ['native', 'microtask', 'immediate']) {
           let stopEvents;
           let failure;
           try {
+            // Newer Hosts project schemas through system-prompt assembly and
+            // require an explicit native root; older Hosts expose schemas().
+            if (typeof ctx.tools.schemas !== 'function') {
+              const require = createRequire(anchor);
+              const native = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-tool-registry-native')).href);
+              ctx.tools.setRoot(new native.NativeToolRegistry());
+            }
+            const schemas = (scope) => typeof ctx.tools.schemas === 'function'
+              ? ctx.tools.schemas(scope)
+              : assembleTools({ scope }).schemas;
             const agents = [];
             const records = [{ key: 'a', connectorId: 'acme', serverName: 'acme', injectionMode: 'always' }];
             let rules = [];
@@ -73,13 +84,17 @@ for (const delivery of ['native', 'microtask', 'immediate']) {
               schemas() {
                 schemaReads += 1;
                 assert.ok(schemaReads < 10000, 'bounded sentinel: schema event storm');
-                return ctx.tools.schemas();
+                return schemas();
               },
               ...(typeof ctx.tools.definitions === 'function' ? {
                 definitions() { reads += 1; return ctx.tools.definitions(); },
               } : {}),
               ...(typeof ctx.tools.view === 'function' ? {
                 view() { reads += 1; return ctx.tools.view(); },
+              } : {}),
+              ...(typeof ctx.tools.visible === 'function' && typeof ctx.tools.names === 'function' ? {
+                visible(...args) { reads += 1; return ctx.tools.visible(...args); },
+                names(...args) { reads += 1; return ctx.tools.names(...args); },
               } : {}),
               guard: (fn) => ctx.tools.guard(fn),
               restrict: (...args) => ctx.tools.restrict(...args),
@@ -136,7 +151,7 @@ for (const delivery of ['native', 'microtask', 'immediate']) {
 
             // Reading schemas alone must not emit tools/change on this Host.
             const beforeEvents = events;
-            ctx.tools.schemas();
+            schemas();
             await settle();
             assert.equal(events, beforeEvents);
 
@@ -148,7 +163,7 @@ for (const delivery of ['native', 'microtask', 'immediate']) {
             stats.restrictedReads = reads;
             for (const agent of agents) {
               assert.equal(agent.ctx.tools.get('mcp__acme__fixture_25', agent), undefined);
-              assert.equal(agent.ctx.tools.schemas(agent).length, 25);
+              assert.equal(schemas(agent).length, 25);
             }
             const removeNew = register('mcp__acme__new_tool');
             await settle();
@@ -162,7 +177,7 @@ for (const delivery of ['native', 'microtask', 'immediate']) {
             records[0].injectionMode = 'always';
             controllers.forEach((controller) => controller.refresh());
             await settle();
-            for (const agent of agents) assert.equal(agent.ctx.tools.schemas(agent).length, 161);
+            for (const agent of agents) assert.equal(schemas(agent).length, 161);
             stats.totalReads = reads;
             stats.schemaReads = schemaReads;
             stats.events = events;

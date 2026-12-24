@@ -599,6 +599,7 @@
       <button data-view="installed"><span id="tab-installed">已安装</span> <span class="tab-count" id="installed-tab-count"></span></button>
       <button data-view="tools"><span id="tab-tools">工具</span></button>
       <a id="smart-control-link" class="icon-btn" href="/mcp-connector/smart-control/" hidden>智能工具</a>
+      <span id="smart-control-status" role="status" hidden></span>
     </div>
     <div id="ui-language" class="language-switch" role="group" aria-label="Language / 语言">
       <button type="button" data-locale="zh-CN" lang="zh-CN" aria-label="简体中文" title="简体中文" aria-pressed="true">中文</button>
@@ -4894,6 +4895,23 @@
     });
   }
 
+  let smartControlState = 'PENDING';
+  function renderSmartControl() {
+    const messages = {
+      SMART_HOST_VERSION_UNVERIFIED: ['当前 Host 版本尚未验证，智能模式不可用；兼容模式不受影响。', 'This Host version is not verified for smart mode. Compatibility mode is unaffected.'],
+      SMART_CONTROL_DISABLED: ['当前配置未启用智能工具控制。', 'Smart tools control is disabled by the current configuration.'],
+      SMART_HOST_PENDING: ['智能工具状态尚未确定。', 'Smart tools status is not yet known.'],
+      SMART_HOST_UNAVAILABLE: ['智能工具暂不可用，请检查 Host 状态。', 'Smart tools are unavailable; check the Host status.'],
+      UNAVAILABLE: ['智能工具当前不可用。', 'Smart tools are currently unavailable.'],
+      NETWORK: ['无法读取智能工具状态，请检查网络或登录状态。', 'Could not read smart tools status; check the network or sign-in.'],
+    };
+    const status = $('#smart-control-status');
+    const message = messages[smartControlState];
+    const text = message ? message[ACTIVE_LOCALE === 'en' ? 1 : 0] : '';
+    if (status.textContent !== text) status.textContent = text;
+    if (status.hidden !== !message) status.hidden = !message;
+    $('#smart-control-link').hidden = smartControlState !== 'AVAILABLE';
+  }
   function syncLanguageButtons() {
     for (const button of $('#ui-language').querySelectorAll('button[data-locale]')) {
       button.setAttribute('aria-pressed', String(button.dataset.locale === ACTIVE_LOCALE));
@@ -4902,6 +4920,7 @@
     // Keep the existing bilingual link and the destination's explicit choice.
     link.textContent = ACTIVE_LOCALE === 'en' ? 'Smart tools' : '智能工具';
     link.href = `/mcp-connector/smart-control/?uiLocale=${ACTIVE_LOCALE}`;
+    renderSmartControl();
   }
 
   applyStaticLocale();
@@ -4934,13 +4953,58 @@
     window.location.assign(url.href);
   });
   syncTabs();
-  fetch('/mcp-connector/smart-control/capabilities', { headers: { accept: 'application/json' } })
-    .then((response) => response.ok ? response.json() : null).then((value) => {
-      if (value?.enabled === true) {
-        const link = $('#smart-control-link'); link.hidden = false;
-        syncLanguageButtons();
-      }
-    }).catch(() => {});
+  let smartProbeSequence = 0;
+  async function refreshSmartControl(sequence) {
+    let response, value;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      response = await fetch('/mcp-connector/smart-control/capabilities', { headers: { accept: 'application/json' }, signal: controller.signal });
+      if (response.ok) value = await response.json();
+    } catch { /* Consult the independent authenticated diagnostic below. */ }
+    finally { clearTimeout(timer); }
+    if (value?.enabled === true) {
+      if (sequence === smartProbeSequence) { smartControlState = 'AVAILABLE'; renderSmartControl(); }
+      return;
+    }
+    const diagnostic = await call('smartHostDiagnostic', {});
+    if (sequence !== smartProbeSequence) return;
+    if (diagnostic.ok !== true) {
+      smartControlState = 'NETWORK';
+    } else if (['SMART_HOST_VERSION_UNVERIFIED', 'SMART_CONTROL_DISABLED', 'SMART_HOST_PENDING', 'SMART_HOST_UNAVAILABLE'].includes(diagnostic.detail?.code)) {
+      smartControlState = diagnostic.detail.code;
+    } else smartControlState = response?.ok && value?.enabled === false ? 'UNAVAILABLE' : 'NETWORK';
+    renderSmartControl();
+  }
+  let smartProbeTimer, smartProbeRunning = false, smartPageActive = true;
+  function scheduleSmartProbe(delay) {
+    clearTimeout(smartProbeTimer);
+    if (!smartPageActive) return;
+    smartProbeTimer = setTimeout(() => {
+      smartProbeTimer = undefined;
+      if (!smartPageActive) return;
+      if (document.hidden) { scheduleSmartProbe(10000); return; }
+      if (smartProbeRunning) return;
+      const sequence = smartProbeSequence;
+      smartProbeRunning = true;
+      void refreshSmartControl(sequence).finally(() => {
+        smartProbeRunning = false;
+        if (smartPageActive) scheduleSmartProbe(sequence === smartProbeSequence ? 10000 : 0);
+      });
+    }, delay);
+  }
+  scheduleSmartProbe(0);
+  window.addEventListener('pagehide', () => {
+    smartPageActive = false;
+    smartProbeSequence++;
+    clearTimeout(smartProbeTimer);
+    smartProbeTimer = undefined;
+  });
+  window.addEventListener('pageshow', () => {
+    if (smartPageActive) return;
+    smartPageActive = true;
+    if (!smartProbeRunning) scheduleSmartProbe(0);
+  });
   $('#first-use').addEventListener('click', () => { recordLocalConversion('quickStartOpened'); openFirstUse(); });
   if (viewStateReady) restoreViewState();
   requestWorkspaceContext();
