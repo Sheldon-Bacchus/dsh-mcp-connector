@@ -9542,3 +9542,50 @@ test('session allowlist guards the governance writer during JSON lock cleanup', 
   assert.equal(denied, true, 'the old in-memory policy cannot allow dispatch after deny reaches disk');
   host.check();
 });
+
+test('setInjectionMode disposal during persist reports failure without disabling the entry', async t => {
+  const host = await remoteReports(t);
+  const table = host.tables.get('connections');
+  const originalPut = table.put;
+  table.put = async (k, value) => {
+    await originalPut(k, value);
+    const pending = host.disposers.splice(0).reverse().map((dispose) => Promise.resolve().then(dispose));
+    await Promise.race([Promise.allSettled(pending), new Promise((resolve) => setTimeout(resolve, 50))]);
+  };
+  const revision = (await host.read()).revision;
+  const result = await host.webCall('setInjectionMode', {
+    key: host.key, mode: host.mode, sessionIds: ['private-a', 'private-b'], expectedRevision: revision,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.detail.reason, 'superseded-by-transition');
+  assert.equal(host.entry().disabled, false, 'superseded injection switch must not disable the entry');
+});
+
+test('reconnect disposal during registration wait fails closed and releases the gate', async t => {
+  const host = makePluginContext({ withWeb: true });
+  t.after(() => host.disposers.forEach(dispose => dispose()));
+  const { apply } = await import('../lib/index.js');
+  await apply(host.ctx, baseConfig());
+  const configured = await host.webCall('configure', {
+    name: 'Plain', serverName: 'plain', transport: 'stdio', command: 'node', args: ['server.js'],
+  });
+  assert.equal(configured.ok, true, configured.message);
+  const key = configured.detail.key;
+  host.tools.register({ name: 'mcp__plain__lookup', parameters: {} });
+  const originalSchemas = host.tools.schemas;
+  let disposed = false;
+  host.tools.schemas = () => {
+    if (!disposed) {
+      disposed = true;
+      for (const dispose of host.disposers.splice(0).reverse()) dispose();
+      return [];
+    }
+    return originalSchemas();
+  };
+  const result = await host.webCall('reconnect', { key });
+  assert.equal(result.ok, false);
+  assert.equal(result.detail.reason, 'superseded-by-transition');
+  assert.equal(disposed, true);
+  const status = host.tools.defs.get('mcp_connector_status');
+  assert.equal(status, undefined, 'plugin disposed after unload');
+});

@@ -15,6 +15,87 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+test('transition ownership guards epoch, token, dispose and guarded restoreState', () => {
+  const rec = { key: 'srv', serverName: 'srv', enabled: true, injectionMode: 'always' };
+  const ctrl = createLazySpawnController({
+    getLatestRecord: (k) => (k === 'srv' ? rec : null),
+  });
+  try {
+    const first = ctrl.beginTransition('srv');
+    assert.equal(first.ok, true);
+    const guard = { token: first.token, epoch: first.epoch };
+    assert.deepEqual(ctrl.checkTransitionOwnership('srv', guard), { ok: true });
+    assert.equal(ctrl.beginTransition('srv').reason, 'transition-in-progress');
+
+    const before = ctrl.captureState('srv');
+    assert.equal(ctrl.noteProvisionOutcome(rec, { status: 'mounted', expectedEpoch: first.epoch }).state, 'mounted');
+    const mounted = ctrl.snapshot();
+    assert.equal(mounted.entries.srv.state, 'mounted');
+    assert.equal(ctrl.noteProvisionOutcome(rec, { status: 'failed', expectedEpoch: first.epoch - 1 }).reason, 'superseded-by-transition');
+    assert.equal(ctrl.snapshot().entries.srv.state, 'mounted');
+    assert.equal(ctrl.restoreState('srv', before, rec, guard), true);
+    assert.equal(ctrl.endTransition('srv', first.token), true);
+
+    const staleGuard = { token: first.token, epoch: first.epoch };
+    assert.equal(ctrl.checkTransitionOwnership('srv', staleGuard).reason, 'superseded-by-transition');
+    assert.equal(ctrl.restoreState('srv', before, rec, staleGuard), false, 'released guard must not restore stale snapshot');
+    const second = ctrl.beginTransition('srv');
+    assert.equal(ctrl.noteProvisionOutcome(rec, { status: 'failed', expectedEpoch: first.epoch }).reason, 'superseded-by-transition');
+    const liveSnapshot = ctrl.captureState('srv');
+    ctrl.dispose();
+    assert.equal(ctrl.checkTransitionOwnership('srv', { token: second.token, epoch: second.epoch }).reason, 'controller-disposed');
+    assert.equal(ctrl.restoreState('srv', liveSnapshot, rec, { token: second.token, epoch: second.epoch }), false);
+    assert.equal(ctrl.noteProvisionOutcome(rec, { status: 'failed', expectedEpoch: second.epoch }).reason, 'controller-disposed');
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test('registration evidence fails closed for malformed snapshots and keeps ambiguous names', () => {
+  const rec = { key: 'srv', serverName: 'srv', enabled: true, injectionMode: 'always' };
+  let response = { supported: true, tools: [] };
+  const ctrl = createLazySpawnController({
+    getLatestRecord: (k) => (k === 'srv' ? rec : null),
+    getAllRecords: () => [rec],
+    readRegisteredTools: () => response,
+    isToolAllowed: () => true,
+  });
+  try {
+    assert.equal(ctrl.capturePreExistingNames(rec).size, 0, 'trusted empty registration stays an empty Set');
+    for (const tools of [[{}], [null], [{ publicName: 'mcp__srv__a' }, {}], [{ name: '' }]]) {
+      response = { supported: true, tools };
+      assert.equal(ctrl.capturePreExistingNames(rec), null, 'malformed snapshot: ' + JSON.stringify(tools));
+      const verification = ctrl.verifyRegisteredTargets(rec, ['mcp__srv__a'], { preExistingNames: new Set(), allRecords: [rec] });
+      assert.equal(verification.verified, false);
+      assert.equal(verification.reason, 'host-registration-malformed');
+    }
+
+    response = {
+      supported: true,
+      tools: [{ name: 'a', publicName: 'mcp__srv__a' }],
+      conflictNames: ['mcp__srv__dupe'],
+    };
+    const captured = ctrl.capturePreExistingNames(rec);
+    assert.equal(captured.has('mcp__srv__a'), true);
+    assert.equal(captured.has('mcp__srv__dupe'), true, 'ambiguous candidate keeps its conflict name');
+
+    response = {
+      supported: true,
+      tools: [{ name: 'a', publicName: 'mcp__srv__a', candidate: { name: 'other' } }],
+    };
+    const ambiguous = ctrl.verifyRegisteredTargets(rec, ['mcp__srv__a'], { preExistingNames: new Set(), allRecords: [rec] });
+    assert.equal(ambiguous.reason, 'ambiguous-registration');
+    assert.equal(ambiguous.verified, false);
+
+    response = { supported: true, tools: [{ name: 'a', publicName: 'mcp__srv__a' }] };
+    const recovered = ctrl.verifyRegisteredTargets(rec, ['mcp__srv__a'], { preExistingNames: new Set(['mcp__srv__dupe']), allRecords: [rec] });
+    assert.equal(recovered.verified, true);
+    assert.equal(recovered.bindingConfidence, 'name-only-unverified');
+  } finally {
+    ctrl.dispose();
+  }
+});
+
 test('process-mode defaults, explicit overrides, and validation', () => {
   assert.deepEqual(PROCESS_MODES, ['on-demand', 'persistent']);
   assert.equal(DEFAULT_IDLE_RECLAIM_MS, 5 * 60_000);

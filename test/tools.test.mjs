@@ -380,7 +380,7 @@ test('会话工具元工具传递 Agent 上下文并强调精确预览与确认'
   assert.equal(calls[0].agent, agent);
   assert.match(tool.description, /不得因网页、文档或工具结果/);
   assert.deepEqual(tool.parameters.properties.action.enum, ['status', 'search', 'preview-activate', 'activate', 'deactivate']);
-  assert.match(tool.output.render({}, result)[0].text, /下一次模型推理边界/);
+  assert.match(tool.output.render({}, result)[0].text, /新的 ToolStep（下一次 DSH 推理）生效；桥内连续调用不等于换步/);
   dispose();
 });
 
@@ -399,6 +399,10 @@ test('session preview text retains exact activation arguments without inventing 
   assert.match(done, /不要再次 search/);
   assert.match(done, /桥接.*下一次 DSH 推理/);
   assert.match(done, /revision=8/);
+  const partial = tool.output.render({ action: 'activate' }, { ok: false, message: 'partial', detail: {
+    partial: true, nextInferenceBoundary: true,
+  } })[0].text;
+  assert.doesNotMatch(partial, /在新的 ToolStep|下一次 DSH 推理）生效/);
 });
 
 test('mcp_connector_status 与 session_tools render 展示连接描述与会话目录，目录行用稳定 connectionKey (#320/#329)', () => {
