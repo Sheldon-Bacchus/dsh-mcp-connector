@@ -282,10 +282,12 @@ test('activation availability mirrors activationPlan checks without leaking hidd
   const record = { key: 'reports', name: 'Secret Reports', serverName: 'reports', injectionMode: 'session' };
   let visible = true;
   let permitted = true;
+  let lazyBlock = null;
   const controller = createSessionToolInjectionController(host.ctx, {
     getRecords: () => [record],
     isRecordVisible: () => visible,
     isToolAllowed: () => permitted,
+    checkLazyActivationBlock: () => lazyBlock,
   });
   controller.mountAgents(host.agentCtx);
   const scope = { visibleKeys: new Set([record.key]) };
@@ -324,6 +326,20 @@ test('activation availability mirrors activationPlan checks without leaking hidd
   assert.deepEqual(controller.activationAvailabilityMany(agent, [request], scope), [
     { activatable: false, hostObserved: false, unavailableReason: 'host-not-observed' },
   ]);
+  assert.throws(() => controller.previewActivation(agent, request, scope), /Host 尚未观察到工具/);
+  lazyBlock = { reason: 'connection-deferred', message: 'deferred' };
+  assert.deepEqual(controller.activationAvailabilityMany(agent, [request], scope), [
+    { activatable: false, hostObserved: false, unavailableReason: 'connection-deferred' },
+  ]);
+  assert.throws(() => controller.previewActivation(agent, request, scope), /deferred/);
+  lazyBlock = { reason: 'unverified' };
+  for (const hostObserved of [false, true]) {
+    host.setNames(hostObserved ? [read] : []);
+    assert.deepEqual(controller.activationAvailabilityMany(agent, [request], scope), [
+      { activatable: false, hostObserved, unavailableReason: 'unverified' },
+    ]);
+    assert.throws(() => controller.previewActivation(agent, request, scope), /停止\/退出未确认.*\/mcp.*面板/);
+  }
   controller.dispose();
 });
 

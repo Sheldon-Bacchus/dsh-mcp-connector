@@ -40,9 +40,10 @@ function makeFixture(overrides = {}) {
     },
     ensureWoken: async (rec, opts) => {
       wakeCalls += 1;
-      if (overrides.wakeResult) return overrides.wakeResult;
       assert.equal(rec.key, record.key);
       assert.ok(opts.publicNames.length > 0);
+      assert.equal(opts.explicit, false, 'model confirmation must not authorize unverified recovery');
+      if (overrides.wakeResult) return overrides.wakeResult;
       status = { dormant: false, state: 'mounted' };
       return { ok: true };
     },
@@ -52,7 +53,10 @@ function makeFixture(overrides = {}) {
     sessionRecordReady: () => ready,
     cachedToolsForRecord: () => ({ tools: cached.map((publicName) => ({ publicName })) }),
     getLifecycleStatus: () => status,
-    checkLazyActivationBlock: () => (status.dormant ? { reason: 'connection-deferred' } : null),
+    checkLazyActivationBlock: () => {
+      if (status.state === 'unverified') return { reason: 'unverified' };
+      return status.dormant ? { reason: 'connection-deferred' } : null;
+    },
     now: () => 1_000,
   };
 
@@ -83,6 +87,22 @@ test('preview-activate handles deferred session connection with willWake=true', 
   assert.equal(res.detail.ttlMinutes, 15);
   assert.equal(res.detail.expiresAt, 1_000 + 15 * 60_000);
   assert.equal(fx.wakeCalls(), 0);
+});
+
+test('unverified connection never enters the model lazy wake path', async () => {
+  const fx = makeFixture();
+  fx.setStatus({ dormant: false, state: 'unverified' });
+  const input = {
+    connectionKey: fx.record.key,
+    publicNames: ['mcp__repomix__file_system_read_directory'],
+    expectedRevision: 0,
+    confirmed: true,
+  };
+  for (const action of ['preview-activate', 'activate']) {
+    assert.deepEqual(await runModelLazyWakeAction({ ...fx.deps, action, input }), { handled: false });
+  }
+  assert.equal(fx.wakeCalls(), 0);
+  assert.equal(fx.activateCalls(), 0);
 });
 
 test('activate refuses to wake without confirmed=true', async () => {
@@ -183,6 +203,32 @@ test('returns errorMessage when wake fails and does not call activate', async ()
   assert.match(res.errorMessage, /spawn-boom/);
   assert.equal(fx.wakeCalls(), 1);
   assert.equal(fx.activateCalls(), 0);
+});
+
+test('distinguishes failed skipped wakes from a successful no-op', async () => {
+  for (const [wakeResult, error] of [
+    [{ ok: false, skipped: true, reason: 'explicit-wake-required' }, /explicit-wake-required/],
+    [{ ok: false, skipped: true }, /wake-failed/],
+    [{ skipped: true, reason: 'explicit-wake-required' }, /explicit-wake-required/],
+    [{ skipped: true }, null],
+  ]) {
+    const fx = makeFixture({ wakeResult });
+    const res = await runModelLazyWakeAction({
+      ...fx.deps,
+      action: 'activate',
+      input: {
+        connectionKey: fx.record.key,
+        publicNames: ['mcp__repomix__file_system_read_directory'],
+        expectedRevision: 0,
+        confirmed: true,
+      },
+    });
+    assert.equal(res.handled, true);
+    assert.equal(fx.wakeCalls(), 1);
+    if (error) assert.match(res.errorMessage, error);
+    else assert.equal(res.errorMessage, undefined);
+    assert.equal(fx.activateCalls(), error ? 0 : 1);
+  }
 });
 
 test('leaves already-mounted connections to legacy path (handled=false)', async () => {

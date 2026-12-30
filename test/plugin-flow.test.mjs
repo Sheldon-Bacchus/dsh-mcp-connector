@@ -1419,6 +1419,132 @@ for (const compactManagementTools of [false, true]) {
   });
 }
 
+test('session_tools search and preview distinguish unverified stop from an unobserved tool', async (t) => {
+  mockDiscoveryFetch(t, () => {});
+  let enables = 0;
+  const { ctx, tools, tables, webCall, disposers } = makePluginContext({
+    withWeb: true,
+    loaderHooks: { onUpdate: ({ patch }) => { if (patch.disabled === false) enables++; } },
+  });
+  t.after(async () => { for (const dispose of disposers.reverse()) await dispose(); });
+  const agent = { id: 'unverified-agent', ctx: { tools: { restrict: () => () => {} } } };
+  tools.restrict = () => () => {};
+  ctx.on = () => () => {};
+  ctx.waterfall = () => {};
+  let command;
+  const inject = ctx.inject;
+  ctx.inject = (deps, callback) => {
+    if (deps.includes('agents')) return callback({ agents: { list: () => [agent] }, effect: ctx.effect });
+    if (deps.includes('commands')) return callback({
+      commands: { register(definition) { command = definition; return () => {}; } },
+      effect: ctx.effect,
+    });
+    return inject(deps, callback);
+  };
+  const { apply } = await import('../lib/index.js');
+  await apply(ctx, baseConfig({ allowModelLazyWake: true }));
+  const publicName = 'mcp__reports__probe_echo';
+  const unregister = tools.register({ name: publicName, parameters: { type: 'object' } });
+  const configured = await webCall('configure', {
+    name: 'reports', serverName: 'reports', url: 'https://reports.example/mcp', injectionMode: 'session',
+  });
+  assert.equal(configured.ok, true, configured.message);
+  await waitFor(() => [...tables.get('tool_catalog').entries()].length === 1);
+  const stopped = await command.handler({ rawInput: 'stop server:reports', agent });
+  assert.equal(stopped.kind, 'success', stopped.text);
+  assert.match(stopped.text, /进程退出未验证/);
+  const before = enables;
+  const session = tools.defs.get('mcp_connector_session_tools');
+  const connectionKey = 'custom-reports';
+  for (const hostObserved of [true, false]) {
+    if (!hostObserved) unregister();
+    const search = await session.execute({ action: 'search', connectionKey }, { agent });
+    assert.equal(search.ok, true, search.message);
+    assert.equal(search.detail.items.length, 1);
+    const [item] = search.detail.items;
+    assert.equal(item.hostObserved, hostObserved);
+    assert.equal(item.activatable, false);
+    assert.equal(item.wakeable, undefined);
+    assert.equal(item.unavailableReason, 'unverified');
+    assert.match(search.message, /停止\/退出未确认.*\/mcp.*面板/);
+    const preview = await session.execute({ action: 'preview-activate', connectionKey, publicNames: [publicName] }, { agent });
+    assert.equal(preview.ok, false);
+    assert.match(preview.message, /停止\/退出未确认.*\/mcp.*面板/);
+    assert.doesNotMatch(preview.message, /Host 尚未观察到/);
+  }
+  assert.equal(enables, before, 'search and preview must not re-enable the loader entry');
+});
+
+test('queued model lazy wake fails closed when the preceding stop becomes unverified', async (t) => {
+  mockDiscoveryFetch(t, () => {});
+  const { ctx, loader, tools, tables, disposers } = makePluginContext();
+  t.after(async () => { for (const dispose of disposers.reverse()) await dispose(); });
+  const agent = { id: 'queued-wake-agent', ctx: { tools: { restrict: () => () => {} } } };
+  tools.restrict = () => () => {};
+  ctx.on = () => () => {};
+  ctx.waterfall = () => {};
+  let command;
+  ctx.inject = (deps, callback) => {
+    if (deps.includes('agents')) return callback({ agents: { list: () => [agent] }, effect: ctx.effect });
+    if (deps.includes('commands')) return callback({
+      commands: { register(definition) { command = definition; return () => {}; } },
+      effect: ctx.effect,
+    });
+  };
+  const record = {
+    key: 'custom-reports', connectorId: 'custom-reports', kind: 'manual', name: 'Reports',
+    serverName: 'reports', url: 'https://reports.example/mcp', transport: 'streamable-http',
+    enabled: true, injectionMode: 'session', processMode: 'on-demand', createdAt: 1, updatedAt: 1,
+  };
+  const { createToolCatalogRecord } = await import('../lib/tool-catalog-cache.js');
+  await tables.get('connections').put(record.key, record);
+  await tables.get('tool_catalog').put(record.key, createToolCatalogRecord(record, [{ name: 'probe_echo' }]));
+  const { apply } = await import('../lib/index.js');
+  await apply(ctx, baseConfig({ allowModelLazyWake: true }));
+
+  const session = tools.defs.get('mcp_connector_session_tools');
+  const target = { connectionKey: record.key, publicNames: ['mcp__reports__probe_echo'] };
+  const preview = await session.execute({ action: 'preview-activate', ...target }, { agent });
+  assert.equal(preview.ok, true, preview.message);
+  assert.equal(preview.detail.willWake, true);
+
+  // Emulate a retained loader entry for the dormant connection. Hold its stop
+  // until activation has been requested in the same turn, behind that stop.
+  const id = `mcp-${record.key}`;
+  await loader.create({ id, disabled: true });
+  const { promise: stopGate, resolve: releaseStop } = Promise.withResolvers();
+  const { promise: disabling, resolve: onDisabling } = Promise.withResolvers();
+  const create = t.mock.method(loader, 'create');
+  const updateEntry = loader.update;
+  const update = t.mock.method(loader, 'update', async (entryId, patch) => {
+    if (entryId === id && patch.disabled === true) {
+      onDisabling();
+      await stopGate;
+    }
+    return updateEntry(entryId, patch);
+  });
+  const stop = command.handler({ rawInput: 'stop server:reports', agent });
+  const activate = session.execute({
+    action: 'activate', ...target, expectedRevision: preview.detail.baseRevision, confirmed: true,
+  }, { agent });
+  try {
+    assert.equal(await Promise.race([disabling, activate.then(() => 'activation settled early'), stop.then(() => 'stop settled early')]), undefined);
+  } finally { releaseStop(); }
+
+  const stopped = await stop;
+  assert.equal(stopped.kind, 'success', stopped.text);
+  assert.match(stopped.text, /进程退出未验证/);
+  const result = await activate;
+  assert.equal(result.ok, false, result.message);
+  assert.match(result.message, /explicit-wake-required/);
+  assert.equal(create.mock.callCount(), 0, 'wake must not provision a new loader entry');
+  assert.deepEqual(update.mock.calls.map(({ arguments: args }) => args), [[id, { disabled: true }]], 'only stop may touch the loader');
+  const status = await session.execute({ action: 'status' }, { agent });
+  assert.equal(status.ok, true, status.message);
+  assert.deepEqual(status.detail.active, []);
+  assert.equal(status.detail.revision, preview.detail.baseRevision);
+});
+
 async function pagedSessionFixture(t, config = {}) {
   const names = Array.from({ length: 55 }, (_, i) => `lookup_${String(i).padStart(2, '0')}`);
   mockDiscoveryFetch(t, (request) => request.method === 'tools/list'

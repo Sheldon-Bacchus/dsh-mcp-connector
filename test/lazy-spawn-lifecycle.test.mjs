@@ -153,6 +153,9 @@ test('B1 wake coalesces single-flight and B2 stop enforces fail-closed guards', 
     assert.equal(unconfirmed.unconfirmed, true);
     assert.equal(ctrl.statusOf('srv').state, 'unverified');
     assert.equal(ctrl.getStatusView('srv').dormant, false);
+    assert.deepEqual(ctrl.checkActivationBlock(rec), { reason: 'unverified' });
+    assert.equal((await ctrl.wake(rec, { agent })).reason, 'explicit-wake-required');
+    assert.equal(provisions, 1);
 
     // disableEntry throw marks failed honestly
     verifyResult = true;
@@ -170,6 +173,7 @@ test('B1 wake coalesces single-flight and B2 stop enforces fail-closed guards', 
     assert.equal(stopped.transport, 'streamable-http');
     assert.equal(stopped.processReleased, false);
     assert.equal(ctrl.isDeferred('srv'), true);
+    assert.equal(ctrl.checkActivationBlock(rec).reason, 'connection-deferred');
   } finally {
     ctrl.dispose();
   }

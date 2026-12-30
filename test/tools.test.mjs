@@ -550,18 +550,19 @@ test('智能管理层的 session 入口保留分页 schema、透传与渲染', a
 });
 
 
-test('session_tools search distinguishes wakeable dormant tools from blocked ones', async () => {
+test('session_tools search distinguishes dormant, unverified and unobserved tools', async () => {
   const { tools } = captureTools({
     sessionTools: async () => ({
       ok: true,
       message: 'found',
       detail: {
-        total: 3,
+        total: 4,
         offset: 0,
         items: [
           { connectionKey: 'k-wake', serverName: 'trendradar', name: 'hot', publicName: 'mcp__trendradar__hot', activatable: false, unavailableReason: 'connection-deferred', wakeable: true },
           { connectionKey: 'k-block', serverName: 'other', name: 'x', publicName: 'mcp__other__x', activatable: false, unavailableReason: 'connection-deferred' },
           { connectionKey: 'k-cache', serverName: 'c', name: 'y', publicName: 'mcp__c__y', activatable: false, unavailableReason: 'host-not-observed' },
+          { connectionKey: 'k-unverified', serverName: 'u', name: 'z', publicName: 'mcp__u__z', activatable: false, unavailableReason: 'unverified' },
         ],
       },
     }),
@@ -573,4 +574,5 @@ test('session_tools search distinguishes wakeable dormant tools from blocked one
   assert.match(text, /mcp__trendradar__hot （休眠中，确认后可唤醒并激活）/);
   assert.match(text, /mcp__other__x （当前不可激活）/);
   assert.match(text, /mcp__c__y （仅缓存，Host 尚未观察到，暂不可激活）/);
+  assert.match(text, /mcp__u__z （上次停止\/退出未确认，需通过 \/mcp 或面板显式重连）/);
 });
