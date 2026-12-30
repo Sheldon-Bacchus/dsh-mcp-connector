@@ -30,6 +30,8 @@ Desktop 和 Web 使用同一个 Host API：
 - 没有 Agent 上下文的 project-only 工具调用会 fail closed；
 - 工具注册变化或作用域提交后，存活 Agent 的 restriction 会重新同步。
 
+对使用环境注册表的 Host，C1 是**插件侧归属策略**：有直接项目归属时以注册表为准；没有直接归属的 subagent 只能沿仍存活的创建者链查找项目，并且链上相关会话的实时工作目录都必须位于该项目的物理目录范围内。待确认的成员变更可立即收回旧项目访问，但不会在注册表确认前授予新项目访问。这不等同于 `dsh-session-environment` 继承创建者已记录的 environment；后者不是递归的 Workspace 归属查询。
+
 连接、Server、Tool 三层 allow/deny 治理与作用域同时生效：只有当前 Workspace 可见且治理规则允许的工具才能执行。
 
 ## 4. 复制、移动、预览与回滚
